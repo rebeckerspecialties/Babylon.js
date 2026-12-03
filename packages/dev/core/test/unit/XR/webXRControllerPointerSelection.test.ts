@@ -22,6 +22,9 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { Sprite } from "core/Sprites/sprite";
 import { SpriteManager } from "core/Sprites/spriteManager";
 import "core/Sprites/spriteSceneComponent";
+// The sprite renderer imports its shaders when it is created: loaded here, they are not loaded after a test that creates one ends
+import "core/Shaders/sprites.vertex";
+import "core/Shaders/sprites.fragment";
 
 // jsdom does not provide PointerEvent; polyfill it for simulatePointerUp
 if (typeof PointerEvent === "undefined") {
