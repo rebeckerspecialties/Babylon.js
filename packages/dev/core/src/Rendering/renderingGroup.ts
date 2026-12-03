@@ -258,13 +258,36 @@ export class RenderingGroup {
     ): void {
         let subIndex = 0;
         let subMesh: SubMesh;
-        const cameraPosition = camera ? camera.globalPosition : RenderingGroup._ZeroVector;
-
-        if (transparent) {
+        const useAlphaIndex = transparent || sortCompareFn === RenderingGroup.defaultTransparentSortCompare;
+        if (useAlphaIndex || sortCompareFn === RenderingGroup.frontToBackSortCompare || sortCompareFn === RenderingGroup.backToFrontSortCompare) {
+            const cameraPosition = camera ? camera.globalPosition : RenderingGroup._ZeroVector;
             for (; subIndex < subMeshes.length; subIndex++) {
                 subMesh = subMeshes.data[subIndex];
-                subMesh._alphaIndex = subMesh.getMesh().alphaIndex;
-                subMesh._distanceToCamera = Vector3.Distance(subMesh.getBoundingInfo().boundingSphere.centerWorld, cameraPosition);
+                if (useAlphaIndex) {
+                    subMesh._alphaIndex = subMesh.getMesh().alphaIndex;
+                }
+                // Known limit: the center is the one of the last synchronization of the bounds, which is lazy (a read of the bounding info of
+                // the mesh, as frustum culling does). The partial submeshes of a mesh nothing reads it from (alwaysSelectAsActiveMesh,
+                // doNotSyncBoundingInfo) keep the key of the place where they were last synchronized.
+                const boundingInfo = subMesh.getBoundingInfo();
+                if (boundingInfo) {
+                    subMesh._distanceToCamera = Vector3.Distance(boundingInfo.boundingSphere.centerWorld, cameraPosition);
+                } else if (!subMesh._isDisposed || !subMesh._isRetired()) {
+                    // A partial submesh created with createBoundingBox set to false has no bounds until its mesh synchronizes them.
+                    // Its key is the world position of its mesh, from the getter the draw uses: the cached matrix is the one of the
+                    // previous frame when a render target renders before the scene evaluates its active meshes.
+                    // The getter can run world matrix observers. Whatever they do to the entries of this queue or of another one
+                    // (new indices, a dispose) is seen where each entry is drawn: see the loop below.
+                    const world = subMesh.getMesh().getWorldMatrix().m;
+                    const x = world[12] - cameraPosition.x;
+                    const y = world[13] - cameraPosition.y;
+                    const z = world[14] - cameraPosition.z;
+                    subMesh._distanceToCamera = Math.sqrt(x * x + y * y + z * z);
+                }
+            }
+            if (subMeshes.length === 0) {
+                // an observer disposed a mesh, which frees the rendering groups
+                return;
             }
         }
 
@@ -275,8 +298,17 @@ export class RenderingGroup {
         }
 
         const scene = sortedArray[0].getMesh().getScene();
+        let hasRetired = false;
         for (subIndex = 0; subIndex < sortedArray.length; subIndex++) {
             subMesh = sortedArray[subIndex];
+
+            // An entry is checked where it is drawn, whatever retired it and whenever (an observer of a sort key or of an earlier draw,
+            // code run between two frames of a queue kept across frames): the only state is the flag of the entry itself, read once here.
+            // A retired entry was released by its mesh after it was queued: its range may no longer fit the geometry, it is not drawn.
+            if (subMesh._isDisposed && subMesh._isRetired()) {
+                hasRetired = true;
+                continue;
+            }
 
             if (scene._activeMeshesFrozenButKeepClipping && !subMesh.isInFrustum(scene._frustumPlanes)) {
                 continue;
@@ -296,6 +328,28 @@ export class RenderingGroup {
 
             subMesh.render(transparent);
         }
+
+        if (hasRetired) {
+            // Only on a render that met one: a queue kept across frames (maintainStateBetweenFrames, frozen active meshes) does not meet it again.
+            RenderingGroup._RemoveRetired(subMeshes);
+        }
+    }
+
+    // Retired entries leave the queue in one stable pass that writes only from the first of them.
+    private static _RemoveRetired(subMeshes: SmartArray<SubMesh>): void {
+        const data = subMeshes.data;
+        const length = subMeshes.length;
+        let write = 0;
+        while (write < length && !(data[write]._isDisposed && data[write]._isRetired())) {
+            write++;
+        }
+        for (let read = write + 1; read < length; read++) {
+            const subMesh = data[read];
+            if (!(subMesh._isDisposed && subMesh._isRetired())) {
+                data[write++] = subMesh;
+            }
+        }
+        subMeshes.length = write;
     }
 
     /**

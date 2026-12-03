@@ -206,6 +206,8 @@ export class SubMesh implements ICullable {
     public _lastColliderTransformMatrix: Nullable<Matrix> = null;
     /** @internal */
     public _wasDispatched = false;
+    /** @internal Set by dispose. The rendering queues read it for each entry they draw, and call _isRetired only when it is set. */
+    public _isDisposed = false;
 
     /** @internal */
     public _renderId = 0;
@@ -495,6 +497,17 @@ export class SubMesh implements ICullable {
             return false;
         }
         return boundingInfo.isCompletelyInFrustum(frustumPlanes);
+    }
+
+    /**
+     * @internal
+     * A retired submesh was released by its mesh (new indices, a dispose) and is no longer one of its submeshes: its range may not fit the
+     * geometry anymore, so a rendering queue that still holds it does not draw it. A submesh disposed and then attached again (the save and
+     * restore of the submeshes around a geometry change) is live.
+     * @returns true if the submesh must not be drawn
+     */
+    public _isRetired(): boolean {
+        return this._isDisposed && this._mesh.subMeshes.indexOf(this) === -1;
     }
 
     /**
@@ -799,6 +812,16 @@ export class SubMesh implements ICullable {
      * @param immediate If true, the effect will be disposed immediately (false by default)
      */
     public dispose(immediate = false): void {
+        this._isDisposed = true;
+        if (this._wasDispatched) {
+            // It may be an entry of the rendering queues. Those of frozen active meshes are not filled again: as when a mesh is disposed, the
+            // scene evaluates its active meshes once more, which queues the submeshes that replace this one, and keeps them frozen.
+            const scene = this._mesh.getScene();
+            if (scene._activeMeshesFrozen) {
+                scene.freeActiveMeshes();
+            }
+        }
+
         if (this._linesIndexBuffer) {
             this._mesh.getScene().getEngine()._releaseBuffer(this._linesIndexBuffer);
             this._linesIndexBuffer = null;
