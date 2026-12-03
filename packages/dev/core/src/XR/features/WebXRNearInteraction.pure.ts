@@ -556,11 +556,13 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
 
                 // near interaction hover
                 let utilitySceneHoverPick = null;
-                if (this._options.useUtilityLayer && this._utilityLayerScene) {
+                // Picking should discover utility content, not create a scene to render every frame.
+                const utilityScene = this._options.useUtilityLayer ? this._existingUtilityLayerScene : null;
+                if (utilityScene) {
                     utilitySceneHoverPick = this._pickWithSphere(
                         controllerData,
                         this._hoverRadius * this._xrSessionManager.worldScalingFactor,
-                        this._utilityLayerScene,
+                        utilityScene,
                         (mesh: AbstractMesh) => this._nearInteractionPredicate(mesh)
                     );
                 }
@@ -583,10 +585,16 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 if (controllerData.hoverInteraction) {
                     let utilitySceneNearPick = null;
                     const radius = (handData ? this._pickRadius : this._controllerPickRadius) * this._xrSessionManager.worldScalingFactor;
-                    if (this._options.useUtilityLayer && this._utilityLayerScene) {
-                        utilitySceneNearPick = this._pickWithSphere(controllerData, radius, this._utilityLayerScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
+                    // Read again: the hover picks can compute world matrices, whose observers can dispose or replace the utility layer
+                    const touchUtilityScene = this._options.useUtilityLayer ? this._existingUtilityLayerScene : null;
+                    if (touchUtilityScene) {
+                        utilitySceneNearPick = this._pickWithSphere(controllerData, radius, touchUtilityScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
                     }
                     const originalSceneNearPick = this._pickWithSphere(controllerData, radius, this._scene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
+                    if (touchUtilityScene && touchUtilityScene.isDisposed) {
+                        // Disposed during the picks above: only the scene's pick counts
+                        utilitySceneNearPick = null;
+                    }
                     const pickInfo = accuratePickInfo(originalSceneNearPick, utilitySceneNearPick);
                     const nearPick = populateNearInteractionInfo(pickInfo);
                     if (nearPick.hit) {
@@ -594,6 +602,13 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                         pick = nearPick;
                         controllerData.nearInteraction = true;
                     }
+                }
+
+                if (pick && pick.pickedMesh && pick.pickedMesh.isDisposed()) {
+                    // Disposed by a later pick of this frame (with its utility layer, for example)
+                    pick = null;
+                    controllerData.hoverInteraction = false;
+                    controllerData.nearInteraction = false;
                 }
 
                 controllerData.stalePick = controllerData.pick;
@@ -629,8 +644,9 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         }
     }
 
-    private get _utilityLayerScene() {
-        return this._options.customUtilityLayerScene || UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene;
+    /** The utility scene to pick in, if there is one: the default layer is not created for picking. */
+    private get _existingUtilityLayerScene(): Nullable<Scene> {
+        return this._options.customUtilityLayerScene || UtilityLayerRenderer._DefaultUtilityLayer?.utilityLayerScene || null;
     }
 
     private _generateVisualCue() {
