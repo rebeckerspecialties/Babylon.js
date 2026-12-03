@@ -397,6 +397,9 @@ export class ObjectRenderer {
     /** @internal */
     public _isFrozen = false;
 
+    // scene._releasedSubMeshCount when the rendering manager was last filled: frozen queues are filled again when it moved
+    private _releasedSubMeshCount = 0;
+
     /** @internal */
     public _freezeActiveMeshesCancel: Nullable<() => void> = null;
 
@@ -990,7 +993,7 @@ export class ObjectRenderer {
         // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
         const boundingBoxRenderer = (scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
 
-        if (scene._activeMeshesFrozen && this._isFrozen) {
+        if (scene._activeMeshesFrozen && this._isFrozen && this._releasedSubMeshCount === scene._releasedSubMeshCount) {
             this._renderingManager.resetSprites();
 
             if (this.enableBoundingBoxRendering && boundingBoxRenderer) {
@@ -1004,6 +1007,7 @@ export class ObjectRenderer {
             return currentRenderList;
         }
 
+        this._releasedSubMeshCount = scene._releasedSubMeshCount;
         this._renderingManager.reset();
         this._activeMeshes.reset();
         this._activeBoundingBoxes.reset();
@@ -1101,7 +1105,7 @@ export class ObjectRenderer {
             }
         }
 
-        if (this.enableBoundingBoxRendering && boundingBoxRenderer && winterIsComing) {
+        if (this.enableBoundingBoxRendering && boundingBoxRenderer && (winterIsComing || this._isFrozen)) {
             for (let i = 0; i < boundingBoxRenderer.renderList.length; i++) {
                 const boundingBox = boundingBoxRenderer.renderList.data[i];
                 this._activeBoundingBoxes.push(boundingBox);
