@@ -42,7 +42,13 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
      * @internal
      * The texture arrays attached to the multiview framebuffer, and the sample count they were attached with
      */
-    public _attachedMultiviewTextures: Nullable<{ framebuffer: Nullable<WebGLFramebuffer>; color: WebGLTexture; depthStencil: WebGLTexture; samples: number }> = null;
+    public _attachedMultiviewTextures: Nullable<{ framebuffer: Nullable<WebGLFramebuffer>; color: WebGLTexture; depthStencil: WebGLTexture; colors: Nullable<WebGLTexture[]>; samples: number }> = null;
+    /**
+     * @internal
+     * The color texture arrays of all the attachments of a multiview render target with several attachments (the first one is
+     * _colorTextureArray). They belong to their creator: the wrapper does not delete them.
+     */
+    public _colorTextureArrays: Nullable<WebGLTexture[]> = null;
     /**
      * @internal
      */
