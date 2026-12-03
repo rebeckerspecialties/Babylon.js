@@ -314,8 +314,10 @@ describe("PrePassRenderer targets of the scene", () => {
                 }
             }
         };
+        // (_setupCamera, where the prepass has one, is the active camera of the scene its setup comes from: held for the scene, not
+        // for a texture)
         for (const key of Object.keys(prePass)) {
-            if (key !== "_scene" && key !== "_engine") {
+            if (key !== "_scene" && key !== "_engine" && key !== "_setupCamera") {
                 visit((prePass as unknown as Record<string, unknown>)[key], `prePass.${key}`, 3);
             }
         }
