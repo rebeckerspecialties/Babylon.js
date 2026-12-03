@@ -62,6 +62,13 @@ export class WebXRInputSource {
      */
     public onDisposeObservable = new Observable<WebXRInputSource>();
     /**
+     * Notified at the end of every disposal, after {@link onDisposeObservable}, with this controller: each observer even if
+     * an observer of onDisposeObservable, of a mesh's disposal or an earlier observer here throws. Internal cleanup that
+     * must follow the disposal (e.g. pointer selection ending a held press) subscribes here.
+     * @internal
+     */
+    public readonly _onDisposedObservable = new Observable<WebXRInputSource>();
+    /**
      * Will be triggered when the mesh associated with the motion controller is done loading.
      * It is also possible that this will never trigger (!) if no mesh was loaded, or if the developer decides to load a different mesh
      * A shortened version of controller -> motion controller -> on mesh loaded.
@@ -156,18 +163,70 @@ export class WebXRInputSource {
      * Disposes of the object
      */
     public dispose() {
-        if (this.grip) {
-            this.grip.dispose(true);
+        if (this._disposed) {
+            return;
         }
-        if (this.motionController) {
-            this.motionController.dispose();
+        // Marked before any observer runs: a model that is still loading is disposed when it arrives, and a disposal
+        // started from one of the observers below does nothing more. Each part is then released even if an observer of an
+        // earlier part's disposal throws (e.g. an application observer of the pointer up that pointer selection cancels as
+        // its controller goes away); the first error surfaces once everything is released.
+        this._disposed = true;
+        let failed = false;
+        let firstError: unknown;
+        try {
+            if (this.grip) {
+                this.grip.dispose(true);
+            }
+        } catch (error) {
+            failed = true;
+            firstError = error;
         }
-        this.pointer.dispose(true);
+        try {
+            if (this.motionController) {
+                this.motionController.dispose();
+            }
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
+        try {
+            this.pointer.dispose(true);
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
         this.onMotionControllerInitObservable.clear();
         this.onMeshLoadedObservable.clear();
-        this.onDisposeObservable.notifyObservers(this);
+        try {
+            this.onDisposeObservable.notifyObservers(this);
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
         this.onDisposeObservable.clear();
-        this._disposed = true;
+        const disposed = this._onDisposedObservable;
+        if (disposed.hasObservers()) {
+            for (const observer of disposed.observers.slice()) {
+                try {
+                    disposed.notifyObserver(observer, this);
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
+                    }
+                }
+            }
+            disposed.clear();
+        }
+        if (failed) {
+            throw firstError;
+        }
     }
 
     /**
