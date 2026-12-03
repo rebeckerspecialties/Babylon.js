@@ -155,8 +155,6 @@ const LocalTempVectors = [new Vector3(), new Vector3(), new Vector3(), new Vecto
  * A module that will enable near interaction near interaction for hands and motion controllers of XR Input Sources
  */
 export class WebXRNearInteraction extends WebXRAbstractFeature {
-    private static _IdCounter = 200;
-
     private _tmpRay: Ray = new Ray(new Vector3(), new Vector3());
 
     private _attachController = (xrController: WebXRInputSource) => {
@@ -185,7 +183,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             downTriggered: false,
             detached: false,
             dispatching: 0,
-            id: WebXRNearInteraction._IdCounter++,
+            id: this._xrSessionManager._allocatePointerId(),
             pickedPointVisualCue: selectionMesh,
         };
 
