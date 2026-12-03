@@ -96,8 +96,8 @@ export function RegisterEngineMultiview(): void {
                 attached.framebuffer === multiviewTexture._framebuffer &&
                 attached.color === multiviewTexture._colorTextureArray &&
                 attached.depthStencil === multiviewTexture._depthStencilTextureArray &&
-                attached.colors === multiviewTexture._colorTextureArrays &&
-                attached.samples === multiviewTexture.samples
+                attached.samples === multiviewTexture.samples &&
+                attached.colors === multiviewTexture._colorTextureArrays
             ) {
                 return;
             }
@@ -105,8 +105,8 @@ export function RegisterEngineMultiview(): void {
                 framebuffer: multiviewTexture._framebuffer,
                 color: multiviewTexture._colorTextureArray,
                 depthStencil: multiviewTexture._depthStencilTextureArray,
-                colors: multiviewTexture._colorTextureArrays,
                 samples: multiviewTexture.samples,
+                colors: multiviewTexture._colorTextureArrays,
             };
             // the attachments after the first one, of a multiview render target with several attachments
             const colorTextureArrays = multiviewTexture._colorTextureArrays;
