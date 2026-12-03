@@ -514,6 +514,16 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                         }
                     }
                 }
+                // No frame follows the end of the session: a press of one of its inputs whose pointer up was left for the next
+                // frame (e.g. by a feature detached at the end) is canceled now, once every observer has released its own.
+                try {
+                    this.scene._inputManager._cancelSimulatedPresses("xr");
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
+                    }
+                }
                 if (failed) {
                     throw firstError;
                 }
@@ -877,7 +887,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
 
     /**
      * Whether the session may still use a layer: it is the base layer, in the render state in effect, in the last
-     * accepted request, or in a request the session has not settled yet.
+     * accepted request, in a request the session has not settled yet, or in the render state an edit waiting for those
+     * requests makes (see {@link _editRenderStateLayers}).
      * A runtime that does not report the layers it composes (no `session.renderState.layers`) may compose a layer that the
      * app put in the render state on the XRSession directly, which cannot be seen. A layer that no request accepted through
      * this session manager in this session included is therefore in use until the session ends; once one did, the last
@@ -904,6 +915,11 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 if (pending.layers.includes(layer)) {
                     return true;
                 }
+            }
+            // An edit waiting for the pending requests to settle can still put the layer in the render state: destroyed
+            // before that, the request would hold a destroyed layer.
+            if (recorded.queued.length && this._projectedRenderStateLayers.includes(layer)) {
+                return true;
             }
         }
         return false;

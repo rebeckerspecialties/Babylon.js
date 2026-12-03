@@ -480,6 +480,10 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         for (const id of keys) {
             // only do this for the selected pointer
             const controllerData = this._controllers[id];
+            if (!controllerData) {
+                // Detached during this frame, by an observer of a far press that an earlier controller's handoff ended
+                continue;
+            }
             const handData = controllerData.xrController?.inputSource.hand;
             // If near interaction is not enabled/available for this controller, skip it
             if (
@@ -632,14 +636,18 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true);
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true, controllerData.xrController);
+                        if (this._controllers[id] !== controllerData) {
+                            // An observer of the far press this ended detached the controller (or this feature)
+                            continue;
+                        }
                     }
                 } else {
                     controllerData.meshUnderPointer = null;
                     controllerData.pickedPointVisualCue.isVisible = false;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false);
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false, controllerData.xrController);
                     }
                 }
             }
@@ -931,8 +939,22 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.pickedPointVisualCue.dispose();
 
         // Detached by code run by one of its pointer events: the event first reaches its remaining observers (see _sendPointerEvent)
-        if (!controllerData.dispatching) {
-            this._xrSessionManager.runInXRFrame(() => this._endDetachedPress(controllerData));
+        if (!controllerData.dispatching && controllerData.downTriggered) {
+            const sessionManager = this._xrSessionManager;
+            if (sessionManager.inXRFrameLoop || !sessionManager.inXRSession) {
+                // In a frame, or with no frame to come: the session's end detaches the features once XR is no longer active
+                this._endDetachedPress(controllerData);
+            } else {
+                // On the next frame, or when the session ends first: no frame follows the end of a session
+                const endObserver = sessionManager.onXRSessionEnded.addOnce(() => {
+                    sessionManager.onXRFrameObservable.remove(frameObserver);
+                    this._endDetachedPress(controllerData);
+                });
+                const frameObserver = sessionManager.onXRFrameObservable.addOnce(() => {
+                    sessionManager.onXRSessionEnded.remove(endObserver);
+                    this._endDetachedPress(controllerData);
+                });
+            }
         }
 
         // remove world scale observer

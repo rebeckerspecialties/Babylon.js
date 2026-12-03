@@ -40,15 +40,22 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
     public _depthStencilTextureArray: Nullable<WebGLTexture> = null;
     /**
      * @internal
-     * The texture arrays attached to the multiview framebuffer, and the sample count they were attached with
-     */
-    public _attachedMultiviewTextures: Nullable<{ framebuffer: Nullable<WebGLFramebuffer>; color: WebGLTexture; depthStencil: WebGLTexture; colors: Nullable<WebGLTexture[]>; samples: number }> = null;
-    /**
-     * @internal
      * The color texture arrays of all the attachments of a multiview render target with several attachments (the first one is
      * _colorTextureArray). They belong to their creator: the wrapper does not delete them.
      */
     public _colorTextureArrays: Nullable<WebGLTexture[]> = null;
+    /**
+     * @internal
+     * The texture arrays attached to the multiview framebuffer (with the color arrays of the attachments after the first one), and the sample
+     * count they were attached with
+     */
+    public _attachedMultiviewTextures: Nullable<{
+        framebuffer: Nullable<WebGLFramebuffer>;
+        color: WebGLTexture;
+        depthStencil: WebGLTexture;
+        samples: number;
+        colors: Nullable<WebGLTexture[]>;
+    }> = null;
     /**
      * @internal
      */
@@ -302,7 +309,8 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             return;
         }
 
-        this._flushLazyClear();
+        // the resolve writes the textures of this render target, which the target of a recorded clear may share
+        this._flushLazyClearOfAttachments();
 
         const engine = this._engine as ThinEngine;
         const currentFramebuffer = engine._currentFramebuffer;
