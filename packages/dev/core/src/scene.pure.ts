@@ -4796,6 +4796,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /** @internal */
     public _activeMeshesFrozen = false;
+    /** @internal Count of the submeshes released by their mesh after a rendering manager dispatched them (see SubMesh.dispose) */
+    public _releasedSubMeshCount = 0;
+    // its value at the last evaluation of the active meshes: frozen active meshes are evaluated again when it moved
+    private _evaluatedReleasedSubMeshCount = 0;
     /** @internal */
     public _activeMeshesFrozenButKeepClipping = false;
     private _skipEvaluateActiveMeshesCompletely = false;
@@ -4974,7 +4978,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        if (this._activeMeshesFrozen && this._activeMeshes.length) {
+        if (this._activeMeshesFrozen && this._activeMeshes.length && this._evaluatedReleasedSubMeshCount === this._releasedSubMeshCount) {
             if (!this._skipEvaluateActiveMeshesCompletely) {
                 const len = this._activeMeshes.length;
                 for (let i = 0; i < len; i++) {
@@ -5001,6 +5005,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this.onBeforeActiveMeshesEvaluationObservable.notifyObservers(this);
 
+        this._evaluatedReleasedSubMeshCount = this._releasedSubMeshCount;
         this.activeCamera._activeMeshes.reset();
         this._activeMeshes.reset();
         this._renderingManager.reset();
