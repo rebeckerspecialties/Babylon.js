@@ -645,6 +645,9 @@ describe("Lazy clear of a camera's target", () => {
                 const mirror = new MirrorTexture("mirror", 16, world.scene);
                 mirror.mirrorPlane = new Plane(0, -1, 0, -2);
                 mirror.renderList = [world.box];
+                // This test follows the mirror's own target. With a camera rendering both eyes at once, a mirror may render the view of each
+                // eye in the layers of another target instead (renderEyeLayersInMultiview, where it exists).
+                (mirror as { renderEyeLayersInMultiview?: boolean }).renderEyeLayersInMultiview = false;
                 (world.box.material as StandardMaterial).reflectionTexture = mirror;
                 world.name(mirror, "mirror");
                 return "mirror";
