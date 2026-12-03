@@ -1,0 +1,107 @@
+name: Windows compatibility (fork CI)
+
+# Fork-only approximation of the "Node and Windows dependency compatibility"
+# job in .azure-pipelines/ci-monorepo.yml (WindowsNode24). Runs only on ci/**
+# branches or on manual dispatch.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ci/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+  PUPPETEER_SKIP_DOWNLOAD: "true"
+
+jobs:
+  unit:
+    name: Unit tests (Windows, Node 24, shard ${{ matrix.shard }}/3)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.16.0"
+          cache: npm
+
+      - name: Use npm 11.18.0
+        shell: cmd
+        run: npx --yes npm@11.18.0 install --global npm@11.18.0
+
+      - name: Install locked dependencies
+        shell: cmd
+        run: npm ci
+
+      - name: Build development packages
+        shell: cmd
+        run: npm run build:source
+
+      - name: Unit tests
+        shell: cmd
+        env:
+          CI: "true"
+        run: npm run test:unit -- --maxWorkers=2 --shard=${{ matrix.shard }}/3
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-shard-${{ matrix.shard }}
+          path: junit.xml
+          if-no-files-found: warn
+
+  builds:
+    name: Compatibility builds (Windows, Node 24)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.16.0"
+          cache: npm
+
+      - name: Use npm 11.18.0
+        shell: cmd
+        run: npx --yes npm@11.18.0 install --global npm@11.18.0
+
+      - name: Install locked dependencies
+        shell: cmd
+        run: npm ci
+
+      - name: Build development packages
+        shell: cmd
+        run: npm run build:source
+
+      - name: Build UMD libraries with Nx and Rollup
+        shell: cmd
+        env:
+          NX_DAEMON: "false"
+        run: npm run build:umd:libs -- --maxParallel=2
+
+      - name: Build an ESM MCP server
+        shell: cmd
+        run: npm run build -w @tools/nme-mcp-server
+
+      - name: Build viewer analysis bundle
+        shell: cmd
+        run: npm run bundle:analyze -w @tools/viewer
