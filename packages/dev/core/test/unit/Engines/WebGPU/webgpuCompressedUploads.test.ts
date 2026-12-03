@@ -11,7 +11,7 @@ describe("WebGPU typed texture uploads", () => {
         ["astc-4x4-unorm", 3, 5, 4, 8, 16],
     ] as const)("writes the supplied %s subview directly in block rows", (format, width, height, physicalWidth, physicalHeight, bytesPerRow) => {
         const writeTexture = vi.fn();
-        const manager = { _device: { queue: { writeTexture } } } as unknown as WebGPUTextureManager;
+        const manager = { _engine: {}, _device: { queue: { writeTexture } } } as unknown as WebGPUTextureManager;
         const bytes = new Uint8Array(new ArrayBuffer(16 + bytesPerRow * 4), 16);
         WebGPUTextureManager.prototype.updateTexture.call(manager, bytes, texture, width, height, 2, format, 1, 2);
         expect(writeTexture).toHaveBeenCalledExactlyOnceWith(
@@ -29,6 +29,7 @@ describe("WebGPU typed texture uploads", () => {
         const encoder = { copyBufferToTexture: vi.fn(), finish: () => ({}) };
         const submit = vi.fn();
         const manager = {
+            _engine: {},
             _device: { createCommandEncoder: () => encoder, queue: { submit } },
             _bufferManager: { createRawBuffer: () => buffer, releaseBuffer: vi.fn() },
         } as unknown as WebGPUTextureManager;
