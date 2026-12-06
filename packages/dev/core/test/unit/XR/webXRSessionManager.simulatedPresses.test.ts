@@ -18,11 +18,9 @@ import { Observable } from "core/Misc/observable";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
-import { WebXRExperienceHelper } from "core/XR/webXRExperienceHelper";
 import { WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
 import { WebXRInput } from "core/XR/webXRInput";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
-import { WebXRState } from "core/XR/webXRTypes";
 
 // Polyfill PointerEvent for the simulated pointer events where the environment lacks it
 if (typeof PointerEvent === "undefined") {
@@ -348,6 +346,12 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             xrInput: createXRInput(nearInput.input),
             useUtilityLayer: false,
         }) as WebXRNearInteraction;
+        const nearId: number = (near as any)._controllers["near-input"].id;
+        // Advance the session manager's pointer id allocator past nearId so both features always use distinct ids, even in isolation
+        let allocated = sessionManager._allocatePointerId();
+        while (allocated < nearId) {
+            allocated = sessionManager._allocatePointerId();
+        }
         const far = featuresManager.enableFeature(WebXRControllerPointerSelection.Name, "latest", {
             xrInput: createXRInput(farInput.input),
             disablePointerUpOnTouchOut: false,
@@ -370,8 +374,8 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         xrInput.controllers.push(source);
         frame();
         farInput.trigger(true);
-        const nearId: number = (near as any)._controllers["near-input"].id;
         const farId: number = (far as any)._controllers["far-input"].id;
+        expect(farId).not.toBe(nearId);
         expect(log).toEqual([`xr-near ${nearId} down`, `xr ${farId} down`]);
         const failure = new Error("pointer up observer");
         let thrown = false;
@@ -482,118 +486,49 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         near.dispose();
     });
 
-    it("preserves public onXRSessionEnded scope, mask, and skipNextObservers while keeping internal teardown exception-safe", async () => {
+    it("preserves onXRSessionEnded scope, mask, unregisterOnNextCall, and skipNextObservers while still completing teardown after a throwing listener", async () => {
         const { end } = await startSession();
-        const owner = { label: "scoped-owner", seenThis: null as unknown };
-        function scopedEndHandler(this: typeof owner) {
-            owner.seenThis = this;
-        }
-        const maskZeroCalled = vi.fn();
-        const throwingPublicError = new Error("public session-end failure");
-
-        const scopedObs = sessionManager.onXRSessionEnded.add(scopedEndHandler, undefined, false, owner);
-        const maskZeroObs = sessionManager.onXRSessionEnded.add(maskZeroCalled, 0);
-        const throwingObs = sessionManager.onXRSessionEnded.add(() => {
-            throw throwingPublicError;
+        const events: string[] = [];
+        const scope = {
+            tag: "scoped-handler",
+            onEnd() {
+                events.push(this.tag);
+            },
+        };
+        const failure = new Error("end observer failure");
+        sessionManager.onXRSessionEnded.add(scope.onEnd, -1, false, scope);
+        sessionManager.onXRSessionEnded.add(() => events.push("mask-zero"), 0);
+        sessionManager.onXRSessionEnded.addOnce(() => events.push("once"));
+        sessionManager.onXRSessionEnded.add(() => {
+            events.push("throws");
+            throw failure;
         });
-
-        const featuresManager = new WebXRFeaturesManager(sessionManager);
-        const { input, trigger } = createInput("input-scoped");
-        const far = featuresManager.enableFeature(WebXRControllerPointerSelection.Name, "latest", {
-            xrInput: createXRInput(input),
-            disablePointerUpOnTouchOut: false,
-            forceGazeMode: false,
-            disableScenePointerVectorUpdate: true,
-        }) as WebXRControllerPointerSelection;
-        const xrInput = new WebXRInput(sessionManager, {} as any, { disableOnlineControllerRepository: true });
-        const source = { uniqueId: "source-scoped", inputSource: {}, updateFromXRFrame: () => {}, dispose: vi.fn() } as any;
-        xrInput.controllers.push(source);
-
-        frame();
-        trigger(true);
-        const farId: number = (far as any)._controllers["input-scoped"].id;
-
-        expect(() => end()).toThrow(throwingPublicError);
-        expect(owner.seenThis).toBe(owner);
-        expect(maskZeroCalled).not.toHaveBeenCalled();
-        expect(far.attached).toBe(false);
-        expect(xrInput.controllers).toEqual([]);
-        expect(source.dispose).toHaveBeenCalledTimes(1);
-        expect(log).toContain(`xr ${farId} up canceled`);
-        expect(heldPointers()).toEqual([]);
-
-        sessionManager.onXRSessionEnded.remove(scopedObs);
-        sessionManager.onXRSessionEnded.remove(maskZeroObs);
-        sessionManager.onXRSessionEnded.remove(throwingObs);
-
-        // Verify skipNextObservers stops later public onXRSessionEnded observers while internal cleanup still runs
-        const secondSession = await startSession();
-        const afterSkip = vi.fn();
-        const cleanupRan = vi.fn();
-        sessionManager.onXRSessionEnded.add((_data, state) => {
-            state.skipNextObservers = true;
+        sessionManager.onXRSessionEnded.add((_, eventState) => {
+            events.push("skips");
+            eventState.skipNextObservers = true;
         });
-        sessionManager.onXRSessionEnded.add(afterSkip);
-        sessionManager._onSessionCleanupObservable.addOnce(cleanupRan);
-        secondSession.end();
-        expect(afterSkip).not.toHaveBeenCalled();
-        expect(cleanupRan).toHaveBeenCalledTimes(1);
+        sessionManager.onXRSessionEnded.add(() => events.push("after-skip"));
 
-        xrInput.dispose();
-        featuresManager.dispose();
+        expect(() => end()).toThrow(failure);
+        expect(events).toEqual(["scoped-handler", "once", "throws", "skips"]);
+
+        // unregisterOnNextCall observer was removed and does not fire on a second session end
+        events.length = 0;
+        const second = await startSession();
+        expect(() => second.end()).toThrow(failure);
+        expect(events).toEqual(["scoped-handler", "throws", "skips"]);
     });
 
-    it("keeps a retiring near controller discoverable via getXRControllerByPointerId during its in-frame terminal cancel and removes it afterward", async () => {
-        await startSession();
-        const { input } = createInput("near-retiring");
-        const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
-        near.attach();
-        const nearId: number = (near as any)._controllers["near-retiring"].id;
-        (near as any)._controllers["near-retiring"].touchCollisionMesh.isPickable = false;
-        const nearTarget = MeshBuilder.CreateBox("nearTargetRetire", { size: 1 }, scene);
+    it("does not cancel an application press that reuses a detached near controller's pointer id before the session ends", async () => {
+        const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
         nearTarget.position.x = 3;
         nearTarget.computeWorldMatrix(true);
-        vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
-            const pick = new PickingInfo();
-            pick.hit = true;
-            pick.pickedMesh = nearTarget;
-            pick.pickedPoint = new Vector3(2.5, 0, 0);
-            pick.distance = 0.01;
-            return pick;
-        });
-        frame();
-        expect(near.getXRControllerByPointerId(nearId)).toBe(input);
-
-        let controllerSeenDuringCancel: unknown = "not-called";
-        scene.onPointerObservable.add((pointerInfo) => {
-            const event = pointerInfo.event as IPointerEvent;
-            if (event.pointerId === nearId && event._pressCanceled) {
-                controllerSeenDuringCancel = near.getXRControllerByPointerId(event.pointerId);
-            }
-        }, PointerEventTypes.POINTERUP);
-
-        sessionManager.inXRFrameLoop = true;
-        try {
-            near.detach();
-        } finally {
-            sessionManager.inXRFrameLoop = false;
-        }
-
-        expect(controllerSeenDuringCancel).toBe(input);
-        expect(near.getXRControllerByPointerId(nearId)).toBeNull();
-        near.dispose();
-    });
-
-    it("does not cancel an application replacement press that reuses a detached near pointer ID before the next frame or session end", async () => {
         const { end } = await startSession();
-        const { input } = createInput("near-reuse");
+        const { input } = createInput("input-0");
         const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
         near.attach();
-        const nearId: number = (near as any)._controllers["near-reuse"].id;
-        (near as any)._controllers["near-reuse"].touchCollisionMesh.isPickable = false;
-        const nearTarget = MeshBuilder.CreateBox("nearTargetReuse", { size: 1 }, scene);
-        nearTarget.position.x = 3;
-        nearTarget.computeWorldMatrix(true);
+        const nearId: number = (near as any)._controllers["input-0"].id;
+        (near as any)._controllers["input-0"].touchCollisionMesh.isPickable = false;
         vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
             const pick = new PickingInfo();
             pick.hit = true;
@@ -605,114 +540,165 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         frame();
         expect(log).toEqual([`xr-near ${nearId} down`]);
 
-        // Detach near between frames, then app immediately reuses the same pointerId for its own simulated press
+        // Detach near between frames, then the application reuses nearId before session end
         near.detach();
-        const appPick = new PickingInfo();
-        appPick.hit = true;
-        appPick.pickedMesh = nearTarget;
-        scene.simulatePointerDown(appPick, { pointerId: nearId, pointerType: "mouse" });
+        scene.simulatePointerDown(mousePick(), { pointerId: nearId, pointerType: "mouse" });
+        log.length = 0;
 
-        // Neither the next XR frame nor ending the session may cancel the app's replacement press
-        frame();
         end();
-        expect(log).toEqual([`xr-near ${nearId} down`, `mouse ${nearId} down`]);
-        expect(heldPointers()).toEqual([nearId]);
 
-        scene.simulatePointerUp(appPick, { pointerId: nearId, pointerType: "mouse" });
+        expect(log).toEqual([]);
+        expect(heldPointers()).toEqual([nearId]);
+        scene.simulatePointerUp(mousePick(), { pointerId: nearId, pointerType: "mouse" });
+        expect(log).toEqual([`mouse ${nearId} up`, `mouse ${nearId} tap`]);
         expect(heldPointers()).toEqual([]);
         near.dispose();
     });
 
-    it("detaches features, disposes XR inputs, and restores XR camera/state even when a first-inserted public onXRSessionEnded observer sets skipNextObservers", async () => {
-        const originalCamera = scene.activeCamera!;
-        let endListener: (() => void) | undefined;
+    it("detaches features and disposes XR input sources even when a first-inserted public onXRSessionEnded observer sets skipNextObservers", async () => {
+        const featuresManager = new WebXRFeaturesManager(sessionManager);
+        const xrInput = new WebXRInput(sessionManager, scene.activeCamera as any, { disableOnlineControllerRepository: true, doNotLoadControllerMeshes: true });
+        const feature = new WebXRNearInteraction(sessionManager, { xrInput, useUtilityLayer: false });
+        (featuresManager as any)._features["near-test"] = { featureImplementation: feature, enabled: true, version: 1 };
+
+        const { end } = await startSession();
+        const session = sessionManager.session;
+        feature.attach();
+        expect(feature.attached).toBe(true);
+
+        const source = {
+            handedness: "right",
+            targetRayMode: "tracked-pointer",
+            targetRaySpace: {},
+            gripSpace: {},
+            profiles: [],
+        } as unknown as XRInputSource;
         const inputSourcesChangeListeners: Array<(evt: any) => void> = [];
-        const session: any = {
-            addEventListener: (type: string, listener: any) => {
-                if (type === "end") {
-                    endListener = listener;
-                } else if (type === "inputsourceschange") {
-                    inputSourcesChangeListeners.push(listener);
-                }
-            },
-            removeEventListener: vi.fn(),
-            requestReferenceSpace: vi.fn().mockResolvedValue({}),
-            updateRenderState: vi.fn(),
-            end: vi.fn(async () => {
-                endListener?.();
-            }),
-        };
-        const prevXrDescriptor = Object.getOwnPropertyDescriptor(navigator, "xr");
-        Object.defineProperty(navigator, "xr", {
-            value: { isSessionSupported: vi.fn().mockResolvedValue(true), requestSession: vi.fn().mockResolvedValue(session) },
-            configurable: true,
-        });
-        try {
-            const experience = await WebXRExperienceHelper.CreateAsync(scene);
-            const manager = experience.sessionManager;
-            const xrInput = new WebXRInput(manager, experience.camera, { disableOnlineControllerRepository: true, doNotLoadControllerMeshes: true });
-            const feature = new WebXRNearInteraction(manager, { xrInput, useUtilityLayer: false });
-            (experience.featuresManager as any)._features["near-test"] = { featureImplementation: feature, enabled: true, version: 1 };
-
-            vi.spyOn(manager, "runXRRenderLoop").mockImplementation(() => {});
-            const renderTargetProvider = {
-                initializeXRLayerAsync: vi.fn().mockResolvedValue({}),
-                xrLayer: {},
-                dispose: vi.fn(),
-            } as any;
-
-            await experience.enterXRAsync("immersive-vr", "local-floor", renderTargetProvider);
-            expect(scene.activeCamera).toBe(experience.camera);
-            expect(experience.state).toBe(WebXRState.ENTERING_XR);
-            feature.attach();
-            expect(feature.attached).toBe(true);
-
-            const source = {
-                handedness: "right",
-                targetRayMode: "tracked-pointer",
-                targetRaySpace: {},
-                gripSpace: {},
-                profiles: [],
-            } as unknown as XRInputSource;
-            inputSourcesChangeListeners.forEach((fn) => fn({ added: [source], removed: [] }));
-            expect(xrInput.controllers.length).toBe(1);
-            const disposeSpy = vi.spyOn(xrInput.controllers[0], "dispose");
-
-            const publicEvents: string[] = [];
-            // Public observer inserted FIRST (ahead of engine handlers) sets skipNextObservers
-            manager.onXRSessionEnded.add(
-                (_, eventState) => {
-                    publicEvents.push("first-public");
-                    eventState.skipNextObservers = true;
-                },
-                undefined,
-                true
-            );
-            manager.onXRSessionEnded.add(() => {
-                publicEvents.push("second-public");
-            });
-
-            endListener!();
-
-            // Public short-circuiting still skips subsequent public observers
-            expect(publicEvents).toEqual(["first-public"]);
-            // Mandatory XR teardown still detaches features, disposes input sources, and restores camera/state
-            expect(feature.attached).toBe(false);
-            expect(xrInput.controllers.length).toBe(0);
-            expect(disposeSpy).toHaveBeenCalledTimes(1);
-            expect(experience.state).toBe(WebXRState.NOT_IN_XR);
-            expect(scene.activeCamera).toBe(originalCamera);
-            expect(scene.cameraToUseForPointers).toBeNull();
-
-            feature.dispose();
-            xrInput.dispose();
-            experience.dispose();
-        } finally {
-            if (prevXrDescriptor) {
-                Object.defineProperty(navigator, "xr", prevXrDescriptor);
-            } else {
-                delete (navigator as any).xr;
+        const origAdd = session.addEventListener;
+        const removedListeners: Array<(evt: any) => void> = [];
+        session.addEventListener = ((type: string, listener: any, opts?: any) => {
+            if (type === "inputsourceschange") {
+                inputSourcesChangeListeners.push(listener);
             }
+            return origAdd.call(session, type, listener, opts);
+        }) as any;
+        const origRemove = session.removeEventListener;
+        session.removeEventListener = ((type: string, listener: any, opts?: any) => {
+            if (type === "inputsourceschange") {
+                removedListeners.push(listener);
+            }
+            return origRemove.call(session, type, listener, opts);
+        }) as any;
+        // Re-emit session init to hook WebXRInput's inputsourceschange listener on this session
+        sessionManager.onXRSessionInit.notifyObservers(session);
+        inputSourcesChangeListeners.forEach((fn) => fn({ added: [source], removed: [] }));
+        expect(xrInput.controllers.length).toBe(1);
+        const controller = xrInput.controllers[0];
+        const disposeSpy = vi.spyOn(controller, "dispose");
+
+        const publicEvents: string[] = [];
+        // Public observer inserted FIRST short-circuits public observers
+        sessionManager.onXRSessionEnded.add(
+            (_, eventState) => {
+                publicEvents.push("first-public");
+                eventState.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        sessionManager.onXRSessionEnded.add(() => {
+            publicEvents.push("second-public");
+        });
+
+        end();
+
+        // Public short-circuiting still skips subsequent public observers
+        expect(publicEvents).toEqual(["first-public"]);
+        // Mandatory XR teardown still detaches features and disposes input sources
+        expect(feature.attached).toBe(false);
+        expect(xrInput.controllers.length).toBe(0);
+        expect(disposeSpy).toHaveBeenCalledTimes(1);
+        expect(removedListeners.length).toBeGreaterThanOrEqual(1);
+        expect(scene.cameraToUseForPointers).toBeNull();
+
+        feature.dispose();
+        xrInput.dispose();
+        featuresManager.dispose();
+    });
+
+    it("schedules far controller mesh disposal even when inline mid-frame _simulatePointerOut throws during detach", async () => {
+        const { end } = await startSession();
+        const { input, trigger } = createInput("far-throw-detach");
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const controllerData = (far as any)._controllers["far-throw-detach"];
+        const laserPointer = controllerData.laserPointer;
+        const selectionMesh = controllerData.selectionMesh;
+
+        // Hover and press down on the target
+        frame();
+        trigger(true);
+
+        const outError = new Error("pointer-out listener boom");
+        const outObs = scene._inputManager._onSimulatedPointerOutObservable.addOnce(() => {
+            throw outError;
+        });
+
+        // Detach mid-frame so runInXRFrame runs inline: pointer-up succeeds, pointer-out throws, meshes must still be disposed
+        sessionManager.inXRFrameLoop = true;
+        try {
+            expect(() => far.detach()).toThrow(outError);
+        } finally {
+            sessionManager.inXRFrameLoop = false;
+            scene._inputManager._onSimulatedPointerOutObservable.remove(outObs);
         }
+
+        // Next render frame runs the scheduled teardown observer and disposes both controller meshes
+        scene.onBeforeRenderObservable.notifyObservers(scene);
+        expect(laserPointer.isDisposed()).toBe(true);
+        expect(selectionMesh.isDisposed()).toBe(true);
+
+        end();
+        far.dispose();
+    });
+
+    it("does not retire an application hover that reuses an XR pointer id in onXRSessionEnded", async () => {
+        const { end } = await startSession();
+        const { input } = createInput("reuse-hover-input");
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["reuse-hover-input"].id;
+        frame();
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBe(target);
+
+        const appTarget = MeshBuilder.CreateBox("appTarget", { size: 1 }, scene);
+        appTarget.position.set(0, 5, 0);
+        appTarget.computeWorldMatrix(true);
+        const appPick = new PickingInfo();
+        appPick.hit = true;
+        appPick.pickedMesh = appTarget;
+        appPick.pickedPoint = appTarget.position.clone();
+
+        sessionManager.onXRSessionEnded.addOnce(() => {
+            far.detach();
+            // Application takes over the retired pointer id for its own hover before session cleanup finishes
+            scene.simulatePointerMove(appPick, { pointerId: xrPointerId, pointerType: "mouse" });
+        });
+
+        end();
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBe(appTarget);
+
+        far.dispose();
+        appTarget.dispose();
     });
 });

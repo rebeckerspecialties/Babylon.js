@@ -69,7 +69,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
     private _sceneRenderObserver: Nullable<Observer<Scene>>;
     private _pointerObserver: Nullable<Observer<PointerInfo>>;
     private _canvasPointerOutObserver: Nullable<Observer<PointerEvent>>;
-    private _simulatedPointerOutObserver: Nullable<Observer<number>>;
+    private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     private _canvasBlurObserver: Nullable<Observer<AbstractEngine>>;
     private _controlAddedObserver: Nullable<Observer<Nullable<Control>>>;
     private _controlRemovedObserver: Nullable<Observer<Nullable<Control>>>;
@@ -80,6 +80,14 @@ export class AdvancedDynamicTexture extends DynamicTexture {
     public _lastPickedControl: Control;
     /** @internal */
     public _lastControlOver: { [pointerId: number]: Control } = {};
+    /** @internal */
+    public _lastControlOverGeneration: { [pointerId: number]: number } = {};
+
+    /** @internal */
+    public _recordControlOverGeneration(pointerId: number): void {
+        const scene = this.getScene();
+        this._lastControlOverGeneration[pointerId] = scene?._inputManager?._advanceHoverGeneration?.() ?? 0;
+    }
     /** @internal */
     public _lastControlDown: { [pointerId: number]: Control } = {};
     /** @internal */
@@ -690,7 +698,6 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         }
         if (this._canvasPointerOutObserver) {
             scene.getEngine().onCanvasPointerOutObservable.remove(this._canvasPointerOutObserver);
-            this._canvasPointerOutObserver = null;
         }
         if (this._simulatedPointerOutObserver) {
             scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
@@ -718,6 +725,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         this.onBeginLayoutObservable.clear();
         this.onEndLayoutObservable.clear();
         this.onGuiReadyObservable.clear();
+        this._lastControlOver = {};
+        this._lastControlOverGeneration = {};
         super.dispose();
     }
 
@@ -960,12 +969,19 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             if (this._capturingControl[pointerId].isPointerBlocker) {
                 this._shouldBlockPointer = true;
             }
+            if (type === PointerEventTypes.POINTERMOVE) {
+                scene._inputManager?._claimSimulatedHover?.(pointerId);
+            }
             this._capturingControl[pointerId]._processObservables(type, x, y, pi, pointerId, buttonIndex);
             return;
         }
 
         this._cursorChanged = false;
-        if (!this._rootContainer._processPicking(x, y, pi, type, pointerId, buttonIndex, deltaX, deltaY)) {
+        if (this._rootContainer._processPicking(x, y, pi, type, pointerId, buttonIndex, deltaX, deltaY)) {
+            if (type === PointerEventTypes.POINTERMOVE) {
+                scene._inputManager?._claimSimulatedHover?.(pointerId);
+            }
+        } else {
             if (!scene.doNotHandleCursors) {
                 this._changeCursor("");
             }
@@ -973,6 +989,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 if (this._lastControlOver[pointerId]) {
                     this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], pi);
                     delete this._lastControlOver[pointerId];
+                    delete this._lastControlOverGeneration[pointerId];
                 }
             }
         }
@@ -1001,7 +1018,15 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      */
     public _cleanControlAfterRemoval(control: Control) {
         this._cleanControlAfterRemovalFromList(this._lastControlDown, control);
-        this._cleanControlAfterRemovalFromList(this._lastControlOver, control);
+        for (const pointerId in this._lastControlOver) {
+            if (!Object.prototype.hasOwnProperty.call(this._lastControlOver, pointerId)) {
+                continue;
+            }
+            if (this._lastControlOver[pointerId] === control) {
+                delete this._lastControlOver[pointerId];
+                delete this._lastControlOverGeneration[pointerId];
+            }
+        }
     }
 
     /**
@@ -1349,6 +1374,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                     this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], pi, true);
                 }
                 delete this._lastControlOver[pointerId];
+                delete this._lastControlOverGeneration[pointerId];
             }
         });
         mesh.enablePointerMoveEvents = supportPointerMove;
@@ -1369,6 +1395,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                         this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], null, true);
                     }
                     delete this._lastControlOver[pointerId];
+                    delete this._lastControlOverGeneration[pointerId];
                 }
             },
             true
@@ -1429,6 +1456,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         delete this._lastControlDown[pointerId];
         delete this._capturingControl[pointerId];
         delete this._lastControlOver[pointerId];
+        delete this._lastControlOverGeneration[pointerId];
         this._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
 
         let failed = false;
@@ -1451,10 +1479,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
         }
-        // Unless an observer of the release moved the pointer onto that control again or another pointer still reaches it.
-        if (controlOver && this._lastControlOver[pointerId] !== controlOver && !this._hasOtherPointerOverControl(controlOver)) {
-            const prevChecking = this._checkingOtherPointersOnOut;
-            this._checkingOtherPointersOnOut = true;
+        // Unless an observer of the release moved the pointer onto that control again or another pointer still hovers it.
+        if (controlOver && this._lastControlOver[pointerId] !== controlOver && !this._hasOtherPointerOverControl(controlOver, pointerId)) {
             try {
                 controlOver._onPointerOut(controlOver, pi);
             } catch (error) {
@@ -1462,8 +1488,6 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                     failed = true;
                     firstError = error;
                 }
-            } finally {
-                this._checkingOtherPointersOnOut = prevChecking;
             }
         }
         if (failed) {
@@ -1471,28 +1495,9 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         }
     }
 
-    /** @internal */
-    public _checkingOtherPointersOnOut = false;
-
-    private _pointerReachesControl(leaf: Control, target: Control): boolean {
-        let current: Nullable<Control> = leaf;
-        while (current) {
-            if (current === target) {
-                return true;
-            }
-            if (current.isPointerBlocker) {
-                return false;
-            }
-            current = current.parent;
-        }
-        return false;
-    }
-
-    /** @internal */
-    public _hasOtherPointerOverControl(control: Control): boolean {
-        for (const key in this._lastControlOver) {
-            const other = this._lastControlOver[key];
-            if (other && this._pointerReachesControl(other, control)) {
+    private _hasOtherPointerOverControl(control: Control, excludedPointerId: number): boolean {
+        for (const id in this._lastControlOver) {
+            if (Number(id) !== excludedPointerId && this._lastControlOver[id] === control) {
                 return true;
             }
         }
@@ -1500,37 +1505,40 @@ export class AdvancedDynamicTexture extends DynamicTexture {
     }
 
     private _attachToOnPointerOut(scene: Scene): void {
-        // Reuse existing listeners when attachToMesh is called again so dispose() never leaks an overwritten handle.
-        if (!this._simulatedPointerOutObserver) {
-            // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
-            this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
-                const controlOver = this._lastControlOver[pointerId];
-                if (controlOver) {
-                    delete this._lastControlOver[pointerId];
-                    if (!this._hasOtherPointerOverControl(controlOver)) {
-                        const prevChecking = this._checkingOtherPointersOnOut;
-                        this._checkingOtherPointersOnOut = true;
-                        try {
-                            controlOver._onPointerOut(controlOver, null);
-                        } finally {
-                            this._checkingOtherPointersOnOut = prevChecking;
-                        }
+        if (this._simulatedPointerOutObserver) {
+            scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
+        }
+        // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
+        this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId, eventState) => {
+            const maxGeneration = typeof eventState.userInfo === "number" ? eventState.userInfo : undefined;
+            const controlOver = this._lastControlOver[pointerId];
+            if (controlOver) {
+                if (maxGeneration !== undefined) {
+                    const controlGeneration = this._lastControlOverGeneration[pointerId];
+                    if (controlGeneration !== undefined && controlGeneration >= maxGeneration) {
+                        return;
                     }
                 }
-            });
-        }
-        if (!this._canvasPointerOutObserver) {
-            this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
-                if (this._lastControlOver[pointerEvent.pointerId]) {
-                    this._lastControlOver[pointerEvent.pointerId]._onPointerOut(this._lastControlOver[pointerEvent.pointerId], null);
+                delete this._lastControlOver[pointerId];
+                delete this._lastControlOverGeneration[pointerId];
+                if (!this._hasOtherPointerOverControl(controlOver, pointerId)) {
+                    controlOver._onPointerOut(controlOver, null);
                 }
-                delete this._lastControlOver[pointerEvent.pointerId];
-                if (this._lastControlDown[pointerEvent.pointerId] && this._lastControlDown[pointerEvent.pointerId] !== this._capturingControl[pointerEvent.pointerId]) {
-                    this._lastControlDown[pointerEvent.pointerId]._forcePointerUp(pointerEvent.pointerId);
-                    delete this._lastControlDown[pointerEvent.pointerId];
-                }
-            });
-        }
+            } else {
+                delete this._lastControlOverGeneration[pointerId];
+            }
+        });
+        this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
+            if (this._lastControlOver[pointerEvent.pointerId]) {
+                this._lastControlOver[pointerEvent.pointerId]._onPointerOut(this._lastControlOver[pointerEvent.pointerId], null);
+            }
+            delete this._lastControlOver[pointerEvent.pointerId];
+            delete this._lastControlOverGeneration[pointerEvent.pointerId];
+            if (this._lastControlDown[pointerEvent.pointerId] && this._lastControlDown[pointerEvent.pointerId] !== this._capturingControl[pointerEvent.pointerId]) {
+                this._lastControlDown[pointerEvent.pointerId]._forcePointerUp(pointerEvent.pointerId);
+                delete this._lastControlDown[pointerEvent.pointerId];
+            }
+        });
     }
     private _attachToOnBlur(scene: Scene): void {
         this._canvasBlurObserver = scene.getEngine().onCanvasBlurObservable.add(() => {
