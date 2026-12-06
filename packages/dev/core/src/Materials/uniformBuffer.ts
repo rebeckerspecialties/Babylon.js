@@ -687,7 +687,8 @@ export class UniformBuffer {
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
         const words1 = UniformBuffer._GetWordView(buf1);
         const words2 = UniformBuffer._GetWordView(buf2);
-        for (let i = 0; i < words1.length; ++i) {
+        const wordCount = words1.length;
+        for (let i = 0; i < wordCount; ++i) {
             if (words1[i] !== words2[i]) {
                 return false;
             }
@@ -1034,14 +1035,11 @@ export class UniformBuffer {
         if (!this._dynamic) {
             // Cache for static uniform buffers
             let changed = false;
+            // The caller checks the matrix cache; this policy is constant for the update.
+            const skipMatrixCheck = size === 16 && !this._engine._features.uniformBufferHardCheckMatrix;
 
             for (let i = 0; i < size; i++) {
-                // We are checking the matrix cache before calling updateUniform so we do not need to check it here
-                // Hence the test for size === 16 to simply commit the matrix values
-                if (
-                    (size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) ||
-                    (words ? this._bufferDataUInt32[location + i] !== words[i] : this._bufferData[location + i] !== Math.fround(data[i]))
-                ) {
+                if (skipMatrixCheck || (words ? this._bufferDataUInt32[location + i] !== words[i] : this._bufferData[location + i] !== Math.fround(data[i]))) {
                     changed = true;
                     if (this._createBufferOnWrite) {
                         this._createNewBuffer();
