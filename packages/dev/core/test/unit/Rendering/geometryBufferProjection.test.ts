@@ -1,0 +1,2232 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { Constants } from "core/Engines/constants";
+import { type Engine } from "core/Engines/engine";
+import "core/Engines/Extensions/engine.multiRender";
+import { NullEngine } from "core/Engines/nullEngine";
+import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
+import { PreProcess } from "core/Engines/Processors/shaderProcessor";
+import { ShaderStore } from "core/Engines/shaderStore";
+import { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial";
+import { MultiMaterial } from "core/Materials/multiMaterial";
+import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import "core/Culling/ray";
+import { HighlightLayer } from "core/Layers/highlightLayer";
+import "core/Layers/effectLayerSceneComponent";
+import { LensFlare } from "core/LensFlares/lensFlare";
+import { LensFlareSystem } from "core/LensFlares/lensFlareSystem";
+import { Color3, Color4 } from "core/Maths/math.color";
+import { Vector3 } from "core/Maths/math.vector";
+import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import { Mesh } from "core/Meshes/mesh";
+import { SubMesh } from "core/Meshes/subMesh";
+import { VertexData } from "core/Meshes/mesh.vertexData";
+import "core/Meshes/instancedMesh";
+import { ParticleSystem } from "core/Particles/particleSystem";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
+import "core/Rendering/boundingBoxRenderer";
+import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import "core/Rendering/geometryBufferRendererSceneComponent";
+import "core/Rendering/prePassRendererSceneComponent";
+import { Scene, ScenePerformancePriority } from "core/scene";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
+import "core/Sprites/spriteSceneComponent";
+
+// Side-effect imports register the vertex shaders and their includes into ShaderStore.
+import "core/Shaders/background.vertex";
+import "core/Shaders/boundingBoxRenderer.fragment";
+import "core/Shaders/boundingBoxRenderer.vertex";
+import "core/Shaders/default.vertex";
+import "core/Shaders/depth.vertex";
+import "core/Shaders/geometry.fragment";
+import "core/Shaders/geometry.vertex";
+import "core/Shaders/openpbr.vertex";
+import "core/Shaders/pass.fragment";
+import "core/Shaders/pbr.vertex";
+import "core/Shaders/postprocess.vertex";
+import "core/ShadersWGSL/background.vertex";
+import "core/ShadersWGSL/default.vertex";
+import "core/ShadersWGSL/depth.vertex";
+import "core/ShadersWGSL/geometry.vertex";
+import "core/ShadersWGSL/openpbr.vertex";
+import "core/ShadersWGSL/pbr.vertex";
+
+// The GeometryBufferRenderer draws every mesh with its own "geometry" vertex shader, and depth-based effects compare what it
+// rasterized with what the mesh's material rasterized. GPUs evaluate each program's floating-point expressions separately, so
+// both programs must reach the clip-space position (and the clip distances) through the same operations: at large world
+// coordinates `viewProjection * finalWorld * p` and `viewProjection * (finalWorld * p)` can fall on different sides of a pixel
+// center. These tests compare, statement by statement, everything each output depends on.
+
+const Languages = [
+    ["GLSL", () => ShaderStore.ShadersStore, () => ShaderStore.IncludesShadersStore, "WEBGL2"],
+    ["WGSL", () => ShaderStore.ShadersStoreWGSL, () => ShaderStore.IncludesShadersStoreWGSL, "WEBGPU"],
+] as const;
+
+const Bones = ["NUM_BONE_INFLUENCERS 4", "BonesPerMesh 2"];
+const Variants: [string, string[]][] = [
+    ["a plain mesh", []],
+    ["instances", ["INSTANCES"]],
+    ["thin instances", ["INSTANCES", "THIN_INSTANCES"]],
+    ["bones", Bones],
+    ["bones with extra influences", ["NUM_BONE_INFLUENCERS 8", "BonesPerMesh 2"]],
+    ["baked vertex animation", [...Bones, "BAKED_VERTEX_ANIMATION_TEXTURE"]],
+    ["instanced baked vertex animation", [...Bones, "BAKED_VERTEX_ANIMATION_TEXTURE", "INSTANCES"]],
+    ["morph targets", ["MORPHTARGETS", "MORPHTARGETS_POSITION", "NUM_MORPH_INFLUENCERS 1"]],
+    ["texture morph targets", ["MORPHTARGETS", "MORPHTARGETS_TEXTURE", "MORPHTARGETS_POSITION", "MORPHTARGETTEXTURE_HASPOSITIONS", "NUM_MORPH_INFLUENCERS 1"]],
+    ["clip planes", ["CLIPPLANE", "CLIPPLANE2", "CLIPPLANE3", "CLIPPLANE4", "CLIPPLANE5", "CLIPPLANE6"]],
+];
+
+// The passes the geometry buffer must agree with, whether their shader supports morph targets,
+// and any extra defines the geometry pass selects for that material's projection order.
+const Passes: [string, string, boolean, string[]][] = [
+    ["StandardMaterial", "defaultVertexShader", true, []],
+    ["PBRMaterial", "pbrVertexShader", true, []],
+    ["OpenPBRMaterial", "openpbrVertexShader", true, []],
+    ["BackgroundMaterial", "backgroundVertexShader", false, ["PROJECT_WORLD_VIEW_PROJECTION"]],
+    ["DepthRenderer", "depthVertexShader", true, []],
+];
+
+const ProjectionTarget = "OUT_POSITION";
+
+describe("GeometryBufferRenderer rasterizes the same coverage as the color pass", () => {
+    let engine: Engine;
+
+    beforeAll(() => {
+        engine = new NullEngine();
+    });
+
+    afterAll(() => {
+        engine.dispose();
+    });
+
+    function preprocessRaw(source: string, defines: string[], includesShadersStore: Record<string, string>, platformName: string): string {
+        const options = {
+            defines: defines.map((define) => `#define ${define}`),
+            indexParameters: { maxSimultaneousMorphTargets: 1, maxSimultaneousLights: 1, buffersCount: 1 },
+            isFragment: false,
+            shouldUseHighPrecisionShader: true,
+            supportsUniformBuffers: true,
+            shadersRepository: "",
+            includesShadersStore,
+            processor: null,
+            version: "300",
+            platformName,
+            processingContext: null,
+            isNDCHalfZRange: false,
+            useReverseDepthBuffer: false,
+        } as unknown as _IProcessingOptions;
+        let code = "";
+        PreProcess(source, options, (processed) => (code = processed), engine);
+        expect(code).not.toBe("");
+        return code.slice(code.indexOf("main("));
+    }
+
+    function toStatements(code: string): string[] {
+        return code
+            .split(/[;{}\n]/)
+            .map(normalize)
+            .filter((statement) => statement.length > 0 && !statement.startsWith("#"));
+    }
+
+    function preprocess(source: string, defines: string[], includesShadersStore: Record<string, string>, platformName: string): string[] {
+        return toStatements(preprocessRaw(source, defines, includesShadersStore, platformName));
+    }
+
+    // Normalizes one statement without changing its value: declarations become plain assignments, the clip-space output of both
+    // languages becomes OUT_POSITION, uniform and attribute structure prefixes and whitespace are dropped, and an identity vec4 constructor around a vec4
+    // expression (the geometry shader writes `vec4 worldPos = vec4(finalWorld * vec4(p, 1.0))`) is removed.
+    function normalize(statement: string): string {
+        let s = statement
+            .trim()
+            .replace(/^(?:var|let)\s+(\w+)\s*(?::\s*[\w<>,]+)?\s*=/, "$1=")
+            .replace(/^(?:(?:highp|mediump|lowp)\s+)?(?:float|int|vec[234]|mat[234])\s+(\w+)\s*=/, "$1=")
+            .replace(/^(?:gl_Position|vertexOutputs\.position)\s*=/, `${ProjectionTarget}=`)
+            .replace(/\s+/g, "")
+            .replace(/\b(?:vertexInputs|vertexOutputs|uniforms|scene|mesh)\./g, "");
+        const identity = /^(worldPos=)vec4f?\((.*)\)$/.exec(s);
+        if (identity && IsBalanced(identity[2]) && !HasTopLevelComma(identity[2])) {
+            s = identity[1] + identity[2];
+        }
+        return s;
+    }
+
+    // The statements an output depends on, in program order, with plain copies (`positionUpdated = position`) propagated.
+    function dependencies(statements: string[], target: number): string[] {
+        const assignment = /^(\w+)(\+)?=(.*)$/;
+        const identifiers = (expression: string) => expression.match(/[A-Za-z_]\w*/g) ?? [];
+        const needed = new Set(identifiers(statements[target].slice(statements[target].indexOf("=") + 1)));
+        const slice = [statements[target]];
+        for (let i = target - 1; i >= 0; i--) {
+            const match = assignment.exec(statements[i]);
+            if (!match || !needed.has(match[1])) {
+                continue;
+            }
+            slice.unshift(statements[i]);
+            if (!match[2]) {
+                needed.delete(match[1]);
+            }
+            for (const id of identifiers(match[3])) {
+                needed.add(id);
+            }
+        }
+        for (let i = 0; i < slice.length - 1; i++) {
+            const copy = /^(\w+)=(\w+)$/.exec(slice[i]);
+            if (copy && slice.every((statement, j) => j === i || (!statement.startsWith(`${copy[1]}=`) && !statement.startsWith(`${copy[1]}+=`)))) {
+                const use = new RegExp(`\\b${copy[1]}\\b`, "g");
+                slice.splice(i--, 1);
+                for (let j = i + 1; j < slice.length; j++) {
+                    slice[j] = slice[j].replace(use, copy[2]);
+                }
+            }
+        }
+        return slice;
+    }
+
+    function outputs(statements: string[], target: RegExp): string[][] {
+        const found: string[][] = [];
+        statements.forEach((statement, index) => {
+            if (target.test(statement)) {
+                found.push(dependencies(statements, index));
+            }
+        });
+        return found;
+    }
+
+    describe.each(Languages)("%s", (_language, getShaders, getIncludes, platformName) => {
+        const run = (shader: string, defines: string[]) => preprocess(getShaders()[shader], defines, getIncludes(), platformName);
+        const runRaw = (shader: string, defines: string[]) => preprocessRaw(getShaders()[shader], defines, getIncludes(), platformName);
+        const projection = new RegExp(`^${ProjectionTarget}=`);
+        const clipDistances = /^fClipDistance\d?=/;
+
+        describe.each(Passes)("%s", (_pass, shader, supportsMorphTargets, geometryDefines) => {
+            it.each(Variants.filter(([name]) => supportsMorphTargets || !name.includes("morph")))(
+                "computes the clip-space position and clip distances like the geometry pass for %s",
+                (_variant, defines) => {
+                    const geometry = run("geometryVertexShader", [...defines, ...geometryDefines]);
+                    const color = run(shader, defines);
+
+                    const geometryProjection = outputs(geometry, projection);
+                    expect(geometryProjection).toHaveLength(1);
+                    expect(outputs(color, projection)).toEqual(geometryProjection);
+                    expect(outputs(color, clipDistances)).toEqual(outputs(geometry, clipDistances));
+                }
+            );
+        });
+
+        // A multiview color pass draws both eyes at once; check the actual eye predicate so reversing the branch fails.
+        describe.each(Passes.filter(([pass]) => pass !== "DepthRenderer"))("%s with MULTIVIEW", (_pass, shader, _supportsMorphTargets, geometryDefines) => {
+            it.each(Variants.filter(([name]) => !name.includes("morph")))("projects each eye under the matching ViewID branch for %s", (_variant, defines) => {
+                const geometry = outputs(run("geometryVertexShader", [...defines, ...geometryDefines]), projection);
+                const rawColor = runRaw(shader, [...defines, "MULTIVIEW"]);
+
+                const multiviewBlock = /if\s*\(\s*gl_ViewID_OVR\s*==\s*0u\s*\)\s*\{([^{}]*)\}\s*else\s*\{([^{}]*)\}/.exec(rawColor);
+                expect(multiviewBlock).not.toBeNull();
+
+                const prefix = toStatements(rawColor.slice(0, multiviewBlock!.index));
+                const eye0 = outputs([...prefix, ...toStatements(multiviewBlock![1])], projection);
+                const eye1 = outputs([...prefix, ...toStatements(multiviewBlock![2])], projection);
+
+                expect(geometry).toHaveLength(1);
+                expect(eye0).toEqual([geometry[0]]);
+                expect(eye1).toEqual([geometry[0].map((statement) => statement.replace(/\bviewProjection\b/g, "viewProjectionR"))]);
+            });
+        });
+
+        // The geometry pass's velocity is unchanged and still matches the color pass's prepass velocity.
+        it.each(Variants.filter(([name]) => !name.includes("bones") && !name.includes("baked")))("computes velocity like the PBR prepass for %s", (_variant, defines) => {
+            const velocity = /^v(?:Current|Previous)Position=/;
+            const geometry = outputs(run("geometryVertexShader", [...defines, "VELOCITY"]), velocity);
+            const color = outputs(run("pbrVertexShader", [...defines, "PREPASS", "PREPASS_VELOCITY"]), velocity);
+
+            expect(geometry).toHaveLength(2);
+            expect(color).toEqual(geometry);
+        });
+    });
+
+    it("selects PROJECT_WORLD_VIEW_PROJECTION in GeometryBufferRenderer according to the material's color projection", async () => {
+        const gbrEngine = new NullEngine();
+        gbrEngine.getCaps().maxDrawBuffers = 8;
+        gbrEngine.getCaps().drawBuffersExtension = true;
+        gbrEngine.getCaps().instancedArrays = true;
+        vi.spyOn(gbrEngine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(gbrEngine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(gbrEngine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(gbrEngine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, gbrEngine);
+            const textureCount = options.textureCount ?? 1;
+            target._attachments = Array.from({ length: textureCount }, (_, index) => index + 1);
+            target.setTextures(
+                Array.from({ length: textureCount + (options.generateDepthTexture ? 1 : 0) }, () => new InternalTexture(gbrEngine, InternalTextureSource.MultiRenderTarget))
+            );
+            return target;
+        });
+
+        const scene = new Scene(gbrEngine);
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = camera;
+        const renderer = new GeometryBufferRenderer(scene);
+        const mesh = CreatePlane("plane", { size: 1 }, scene);
+        const subMesh = mesh.subMeshes[0];
+        const gbrPassId = renderer.getGBuffer().renderPassId;
+
+        const waitForReady = async () => {
+            const prevPassId = gbrEngine.currentRenderPassId;
+            try {
+                gbrEngine.currentRenderPassId = gbrPassId;
+                await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+                return subMesh._getDrawWrapper(gbrPassId)?.defines ?? "";
+            } finally {
+                gbrEngine.currentRenderPassId = prevPassId;
+            }
+        };
+
+        try {
+            mesh.material = new StandardMaterial("std", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            mesh.material = new PBRMaterial("pbr", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            mesh.material = new OpenPBRMaterial("openpbr", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            mesh.material = new BackgroundMaterial("bg", scene);
+            expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // Switching back to a worldPos-projected material clears the define.
+            const std2 = new StandardMaterial("std2", scene);
+            mesh.material = std2;
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // A camera-only BackgroundMaterial override selects PROJECT_WORLD_VIEW_PROJECTION for the G-buffer
+            // even while the G-buffer pass itself resolves mesh.material (StandardMaterial) for other defines.
+            camera.renderPassId = gbrEngine.createRenderPassId("cameraColorPass");
+            const bgOverride = new BackgroundMaterial("bgOverride", scene);
+            mesh.setMaterialForRenderPass(camera.renderPassId, bgOverride);
+            expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // Removing the camera-only override restores StandardMaterial's worldPos-first projection.
+            mesh.setMaterialForRenderPass(camera.renderPassId, undefined);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // When camera.outputRenderTarget has its own renderPassId and resolves a different material from
+            // camera.renderPassId, PrePassRenderer's _beforeCameraDraw hook switches the color draw to camera.renderPassId.
+            const outputTarget = new RenderTargetTexture("cameraOutput", 64, scene);
+            try {
+                camera.outputRenderTarget = outputTarget;
+                const bgBase = new BackgroundMaterial("bgBase", scene);
+                const stdOutputOverride = new StandardMaterial("stdOutputOverride", scene);
+                mesh.material = bgBase;
+                mesh.setMaterialForRenderPass(outputTarget.renderPassId, stdOutputOverride);
+
+                // Without PrePassRenderer, the color draw uses outputTarget.renderPassId (StandardMaterial).
+                expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
+                expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // With PrePassRenderer enabled, the color draw uses camera.renderPassId (BackgroundMaterial).
+                const prePass = scene.enablePrePassRenderer();
+                expect(prePass).not.toBeNull();
+                expect(scene._getColorRenderPassId(camera)).toBe(camera.renderPassId);
+                expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Reversing the two materials confirms the opposite direction: outputTarget has BackgroundMaterial,
+                // camera.renderPassId has StandardMaterial.
+                mesh.material = stdOutputOverride;
+                mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
+                expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Disabling PrePassRenderer returns the color draw to outputTarget.renderPassId (BackgroundMaterial).
+                scene.disablePrePassRenderer();
+                expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
+                expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Detaching PrePassRenderer inside the per-camera onBeforeRenderTargetsRenderObservable callback
+                // (armed from onBeforeCameraRenderObservable so the scene-level render-targets notification does not
+                // consume it early) must keep mesh/instance preparation, G-buffer projection, and color draw on
+                // outputTarget.renderPassId, including WebGPU per-pass instanced meshes.
+                scene.enablePrePassRenderer();
+                mesh.material = stdOutputOverride;
+                mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
+                const instance = mesh.createInstance("planeInstance");
+                instance.position.x = 0.25;
+                // Simulate WebGPU per-render-pass instance data storage
+                (mesh as unknown as { _instanceDataStorage: { useMonoDataStorageRenderPass: boolean } })._instanceDataStorage.useMonoDataStorageRenderPass = false;
+                // Attach the geometry buffer renderer to the scene so scene.render() renders it during the render-targets phase.
+                scene.geometryBufferRenderer = renderer;
+                // Ensure both materials are ready before capturing the transition frame.
+                const prevPass = gbrEngine.currentRenderPassId;
+                try {
+                    gbrEngine.currentRenderPassId = camera.renderPassId;
+                    await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                    gbrEngine.currentRenderPassId = outputTarget.renderPassId;
+                    await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                } finally {
+                    gbrEngine.currentRenderPassId = prevPass;
+                }
+                let passAtDetach: number | undefined;
+                let drawnPassId: number | undefined;
+                let drawnMaterial: unknown;
+                let drawnInstances: unknown[] | undefined;
+                let evalBeforeCount = 0;
+                const particles = new ParticleSystem("transitionParticles", 8, scene);
+                particles.emitter = mesh;
+                vi.spyOn(particles, "isReady").mockReturnValue(true);
+                particles.start();
+                const animateSpy = vi.spyOn(particles, "animate").mockImplementation(() => {});
+                const evalCountObserver = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
+                    evalBeforeCount++;
+                });
+                const drawObserver = mesh.onBeforeRenderObservable.add(() => {
+                    if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                        drawnPassId = gbrEngine.currentRenderPassId;
+                        drawnMaterial = subMesh.getMaterial();
+                        const batch = mesh._getInstancesRenderList(subMesh._id);
+                        drawnInstances = batch.visibleInstances[subMesh._id]?.slice() ?? [];
+                    }
+                });
+                const armDetachObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
+                    scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                        passAtDetach = gbrEngine.currentRenderPassId;
+                        scene.disablePrePassRenderer();
+                    });
+                });
+                try {
+                    scene.render();
+                    expect(passAtDetach).toBe(camera.renderPassId);
+                    expect(drawnPassId).toBe(outputTarget.renderPassId);
+                    expect(drawnMaterial).toBe(bgBase);
+                    expect(drawnInstances).toEqual([instance]);
+                    // Rebuilding for the new pass must not replay full active-mesh evaluation or advance particles twice.
+                    expect(evalBeforeCount).toBe(1);
+                    expect(animateSpy).toHaveBeenCalledTimes(1);
+                    expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                    // Same PrePass detach transition with freezeActiveMeshes() enabled must still populate WebGPU
+                    // per-pass instanced meshes on the new pass instead of dropping them.
+                    scene.enablePrePassRenderer();
+                    scene.render();
+                    scene.freezeActiveMeshes();
+                    await vi.waitFor(() => expect((scene as unknown as { _activeMeshesFrozen: boolean })._activeMeshesFrozen).toBe(true));
+                    drawnPassId = undefined;
+                    drawnMaterial = undefined;
+                    drawnInstances = undefined;
+                    animateSpy.mockClear();
+                    scene.onBeforeCameraRenderObservable.addOnce(() => {
+                        scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                            scene.disablePrePassRenderer();
+                        });
+                    });
+                    scene.render();
+                    expect(drawnPassId).toBe(outputTarget.renderPassId);
+                    expect(drawnMaterial).toBe(bgBase);
+                    expect(drawnInstances).toEqual([instance]);
+                    expect(animateSpy).toHaveBeenCalledTimes(1);
+                    expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                } finally {
+                    scene.unfreezeActiveMeshes();
+                    mesh.onBeforeRenderObservable.remove(drawObserver);
+                    scene.onBeforeCameraRenderObservable.remove(armDetachObserver);
+                    scene.onBeforeActiveMeshesEvaluationObservable.remove(evalCountObserver);
+                    animateSpy.mockRestore();
+                    particles.dispose();
+                    instance.dispose();
+                    (mesh as unknown as { _instanceDataStorage: { useMonoDataStorageRenderPass: boolean } })._instanceDataStorage.useMonoDataStorageRenderPass = true;
+                }
+
+                // Swapping camera.outputRenderTarget from A to B inside onBeforeRenderTargetsRenderObservable must
+                // bind AND clear the newly selected target B before drawing to it.
+                const outputTargetB = new RenderTargetTexture("cameraOutputB", 64, scene);
+                try {
+                    camera.outputRenderTarget = outputTarget;
+                    mesh.material = stdOutputOverride;
+                    mesh.setMaterialForRenderPass(outputTarget.renderPassId, stdOutputOverride);
+                    mesh.setMaterialForRenderPass(outputTargetB.renderPassId, bgBase);
+                    const prevPassSwap = gbrEngine.currentRenderPassId;
+                    try {
+                        gbrEngine.currentRenderPassId = outputTarget.renderPassId;
+                        await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                        gbrEngine.currentRenderPassId = outputTargetB.renderPassId;
+                        await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                    } finally {
+                        gbrEngine.currentRenderPassId = prevPassSwap;
+                    }
+
+                    const clearedTargets: unknown[] = [];
+                    const origClear = gbrEngine.clear.bind(gbrEngine);
+                    const clearSpy = vi.spyOn(gbrEngine, "clear").mockImplementation((...args) => {
+                        clearedTargets.push(gbrEngine._currentRenderTarget);
+                        return origClear(...args);
+                    });
+                    let beforeSwapDrawnTarget: unknown;
+                    let beforeSwapDrawnPass: number | undefined;
+                    let beforeSwapDrawnMaterial: unknown;
+                    const beforeSwapDrawObs = mesh.onBeforeRenderObservable.add(() => {
+                        if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                            beforeSwapDrawnTarget = gbrEngine._currentRenderTarget;
+                            beforeSwapDrawnPass = gbrEngine.currentRenderPassId;
+                            beforeSwapDrawnMaterial = subMesh.getMaterial();
+                        }
+                    });
+                    scene.onBeforeCameraRenderObservable.addOnce(() => {
+                        scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                            camera.outputRenderTarget = outputTargetB;
+                        });
+                    });
+                    try {
+                        scene.render();
+                        expect(clearedTargets).toContain(outputTargetB.renderTarget);
+                        expect(beforeSwapDrawnTarget).toBe(outputTargetB.renderTarget);
+                        expect(beforeSwapDrawnPass).toBe(outputTargetB.renderPassId);
+                        expect(beforeSwapDrawnMaterial).toBe(bgBase);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                    } finally {
+                        mesh.onBeforeRenderObservable.remove(beforeSwapDrawObs);
+                        clearSpy.mockRestore();
+                    }
+
+                    // Swapping camera.outputRenderTarget from A to B inside a custom RTT's onAfterRenderObservable
+                    // (after pass ID is settled, before framebuffer rebind) must keep BOTH the bound framebuffer and
+                    // material/pass/G-buffer on A for this frame, and apply B on the next frame.
+                    const customRtt = new RenderTargetTexture("customSwapRtt", 32, scene);
+                    customRtt.renderList = [];
+                    camera.outputRenderTarget = outputTarget;
+                    camera.customRenderTargets.push(customRtt);
+                    let rttSwapFrame1Target: unknown;
+                    let rttSwapFrame1Pass: number | undefined;
+                    let rttSwapFrame1Material: unknown;
+                    let rttSwapFrame2Target: unknown;
+                    let rttSwapFrame2Pass: number | undefined;
+                    let rttSwapFrame2Material: unknown;
+                    let rttSwapIsFrame2 = false;
+                    const rttSwapDrawObserver = mesh.onBeforeRenderObservable.add(() => {
+                        if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                            if (!rttSwapIsFrame2) {
+                                rttSwapFrame1Target = gbrEngine._currentRenderTarget;
+                                rttSwapFrame1Pass = gbrEngine.currentRenderPassId;
+                                rttSwapFrame1Material = subMesh.getMaterial();
+                            } else {
+                                rttSwapFrame2Target = gbrEngine._currentRenderTarget;
+                                rttSwapFrame2Pass = gbrEngine.currentRenderPassId;
+                                rttSwapFrame2Material = subMesh.getMaterial();
+                            }
+                        }
+                    });
+                    customRtt.onAfterRenderObservable.addOnce(() => {
+                        camera.outputRenderTarget = outputTargetB;
+                    });
+                    try {
+                        scene.render();
+                        expect(rttSwapFrame1Target).toBe(outputTarget.renderTarget);
+                        expect(rttSwapFrame1Pass).toBe(outputTarget.renderPassId);
+                        expect(rttSwapFrame1Material).toBe(stdOutputOverride);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                        rttSwapIsFrame2 = true;
+                        scene.render();
+                        expect(rttSwapFrame2Target).toBe(outputTargetB.renderTarget);
+                        expect(rttSwapFrame2Pass).toBe(outputTargetB.renderPassId);
+                        expect(rttSwapFrame2Material).toBe(bgBase);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                    } finally {
+                        mesh.onBeforeRenderObservable.remove(rttSwapDrawObserver);
+                        camera.customRenderTargets = camera.customRenderTargets.filter((rt) => rt !== customRtt);
+                        customRtt.dispose();
+                    }
+
+                    // Swapping camera.outputRenderTarget from A to B inside onAfterRenderTargetsRenderObservable
+                    // (including with a camera PassPostProcess) must keep color draw AND post-process presentation on A
+                    // for the swap frame, and present to B on the next frame.
+                    camera.outputRenderTarget = outputTarget;
+                    const passPostProcess = new PassPostProcess("cameraPassPP", 1, camera);
+                    await vi.waitFor(() => expect(passPostProcess.isReady()).toBe(true));
+                    let frame1Pass: number | undefined;
+                    let frame1Material: unknown;
+                    let frame2Pass: number | undefined;
+                    let frame2Material: unknown;
+                    const presentedTargets: unknown[] = [];
+                    let isFrame2 = false;
+                    const swapDrawObserver = mesh.onBeforeRenderObservable.add(() => {
+                        if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                            if (!isFrame2) {
+                                frame1Pass = gbrEngine.currentRenderPassId;
+                                frame1Material = subMesh.getMaterial();
+                            } else {
+                                frame2Pass = gbrEngine.currentRenderPassId;
+                                frame2Material = subMesh.getMaterial();
+                            }
+                        }
+                    });
+                    const prepareFrameSpy = vi.spyOn(scene.postProcessManager, "_prepareFrame");
+                    const ppPresentObserver = passPostProcess.onBeforeRenderObservable.add(() => {
+                        presentedTargets.push(gbrEngine._currentRenderTarget);
+                    });
+                    const armSwapObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
+                        scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                            camera.outputRenderTarget = outputTargetB;
+                        });
+                    });
+                    try {
+                        scene.render();
+                        expect(frame1Pass).toBe(outputTarget.renderPassId);
+                        expect(frame1Material).toBe(stdOutputOverride);
+                        expect(prepareFrameSpy).toHaveBeenLastCalledWith(outputTarget.getInternalTexture());
+                        expect(presentedTargets).toEqual([outputTarget.renderTarget]);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                        isFrame2 = true;
+                        scene.render();
+                        expect(frame2Pass).toBe(outputTargetB.renderPassId);
+                        expect(frame2Material).toBe(bgBase);
+                        expect(prepareFrameSpy).toHaveBeenLastCalledWith(outputTargetB.getInternalTexture());
+                        expect(presentedTargets).toEqual([outputTarget.renderTarget, outputTargetB.renderTarget]);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                    } finally {
+                        prepareFrameSpy.mockRestore();
+                        passPostProcess.onBeforeRenderObservable.remove(ppPresentObserver);
+                        passPostProcess.dispose(camera);
+                        mesh.onBeforeRenderObservable.remove(swapDrawObserver);
+                        scene.onBeforeCameraRenderObservable.remove(armSwapObserver);
+                        mesh.setMaterialForRenderPass(outputTargetB.renderPassId, undefined);
+                    }
+                } finally {
+                    outputTargetB.dispose();
+                }
+            } finally {
+                camera.outputRenderTarget = null;
+                scene.disablePrePassRenderer();
+                outputTarget.dispose();
+            }
+        } finally {
+            vi.restoreAllMocks();
+            renderer.dispose();
+            scene.dispose();
+            gbrEngine.dispose();
+        }
+    });
+
+    it("preserves frozen multi-submesh selection when the camera moves during a color render-pass switch", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "restoreSingleAttachment").mockImplementation(() => {});
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation(() => {});
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            camera.setTarget(new Vector3(0, 0, 2));
+            scene.activeCamera = camera;
+            const passA = camera.renderPassId;
+            const outputTarget = new RenderTargetTexture("passB", 64, scene);
+            expect(outputTarget.renderPassId).not.toBe(passA);
+
+            const mesh = new Mesh("multiSubMesh", scene);
+            const vertexData = new VertexData();
+            // Submesh 0 & 1 sit at z = 2 (in front of camera); submesh 2 sits at z = -20 (behind camera).
+            vertexData.positions = [-1, -1, 2, 0, -1, 2, -0.5, 1, 2, 0, -1, 2, 1, -1, 2, 0.5, 1, 2, -1, -1, -20, 1, -1, -20, 0, 1, -20];
+            vertexData.indices = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+            vertexData.normals = [0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
+            vertexData.applyToMesh(mesh);
+
+            mesh.subMeshes = [];
+            const subFrontA = new SubMesh(0, 0, 3, 0, 3, mesh);
+            const subFrontB = new SubMesh(1, 3, 3, 3, 3, mesh);
+            const subBack = new SubMesh(0, 6, 3, 6, 3, mesh);
+            const mat = new StandardMaterial("mat", scene);
+            const fullMulti = new MultiMaterial("fullMulti", scene);
+            fullMulti.subMaterials = [mat, mat];
+            const nullSecondMulti = new MultiMaterial("nullSecondMulti", scene);
+            nullSecondMulti.subMaterials = [mat, null];
+            mesh.material = fullMulti;
+            mesh.setMaterialForRenderPass(outputTarget.renderPassId, nullSecondMulti);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const drawnPasses: number[] = [];
+            const renderSpy = vi.spyOn(mesh, "render").mockImplementation(function (this: Mesh, subMesh: SubMesh) {
+                drawnSubMeshes.push(subMesh);
+                drawnPasses.push(engine.currentRenderPassId);
+                return this;
+            });
+
+            let frozen = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozen = true;
+            });
+            expect(frozen).toBe(true);
+
+            // Calling freezeActiveMeshes() a second time while already frozen must preserve the captured submesh selection.
+            let frozenAgain = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozenAgain = true;
+            });
+            expect(frozenAgain).toBe(true);
+
+            // Pass A (canvas): both front submeshes draw; clipped subBack does not.
+            drawnSubMeshes.length = 0;
+            drawnPasses.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toEqual([subFrontA, subFrontB]);
+            expect(drawnPasses).toEqual([passA, passA]);
+
+            // Turn the camera away so subFrontA/B are temporarily outside the frustum and subBack is inside,
+            // then switch to a genuinely distinct pass ID (outputTarget) whose MultiMaterial has a null entry for subFrontB.
+            camera.setTarget(new Vector3(0, 0, -20));
+            camera.outputRenderTarget = outputTarget;
+            drawnSubMeshes.length = 0;
+            drawnPasses.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toEqual([subFrontA]);
+            expect(drawnPasses).toEqual([outputTarget.renderPassId]);
+
+            // Returning to Pass A must derive queues from the original frozen selection: subFrontB is restored,
+            // subFrontA is still present, and subBack is never resurrected.
+            camera.setTarget(new Vector3(0, 0, 2));
+            camera.outputRenderTarget = null;
+            drawnSubMeshes.length = 0;
+            drawnPasses.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toEqual([subFrontA, subFrontB]);
+            expect(drawnPasses).toEqual([passA, passA]);
+
+            expect(subBack).not.toBe(subFrontA);
+            renderSpy.mockRestore();
+            outputTarget.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            scene.disablePrePassRenderer();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("refreshes a previously used output pass's frozen instance buffer once when its visible instance changes without a buffer resize", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -20), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const outputTarget = new RenderTargetTexture("outputA", 64, scene);
+            const sourceMesh = CreatePlane("source", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("instMat", scene);
+            // Enable per-pass instance storage (as in WebGPU) so canvas and outputTarget own separate GPU instance buffers.
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const instA = sourceMesh.createInstance("instA");
+            instA.position.x = 1;
+            const instB = sourceMesh.createInstance("instB");
+            instB.position.x = 5;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1 on outputTarget with only instA enabled: allocates outputTarget's instance buffer with instA (tx = 1).
+            instA.setEnabled(true);
+            instB.setEnabled(false);
+            camera.outputRenderTarget = outputTarget;
+            scene.render();
+
+            const outputPassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[outputTarget.renderPassId];
+            expect(outputPassStorage?.instancesBuffer).toBeTruthy();
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(1);
+
+            // Switch to canvas, swap visible instance to instB (same count -> no buffer resize), and freeze active meshes + meshes.
+            camera.outputRenderTarget = null;
+            instA.setEnabled(false);
+            instB.setEnabled(true);
+            scene.render();
+
+            let frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+            expect((sourceMesh as any)._instanceDataStorage.isFrozen).toBe(true);
+
+            const mainPassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[camera.renderPassId];
+            expect(mainPassStorage?.instancesBuffer).toBeTruthy();
+
+            // Switch back to the previously used outputTarget pass while frozen: must repack and upload instB (tx = 5) once.
+            const outputUpdateSpy = vi.spyOn(outputPassStorage.instancesBuffer, "updateDirectly");
+            const mainUpdateSpy = vi.spyOn(mainPassStorage.instancesBuffer, "updateDirectly");
+            camera.outputRenderTarget = outputTarget;
+            scene.render();
+            expect(outputUpdateSpy).toHaveBeenCalledTimes(1);
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(5);
+
+            // Alternating between two warmed passes with the same inputs while frozen must NOT re-upload either pass.
+            const camera2 = new FreeCamera("camera2", new Vector3(0, 0, -20), scene);
+            camera2.setTarget(Vector3.Zero());
+            camera2.outputRenderTarget = outputTarget;
+            camera.outputRenderTarget = null;
+            scene.activeCameras = [camera, camera2];
+
+            for (let f = 0; f < 3; f++) {
+                scene.render();
+            }
+            expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
+            expect(outputUpdateSpy).toHaveBeenCalledTimes(1);
+
+            // Changing the visible instance set on one pass (same buffer size) and re-freezing must refresh the other pass once.
+            scene.unfreezeActiveMeshes();
+            scene.activeCameras = [camera];
+            instA.setEnabled(true);
+            instB.setEnabled(false);
+            scene.render();
+            frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+
+            mainUpdateSpy.mockClear();
+            outputUpdateSpy.mockClear();
+            scene.activeCameras = [camera2, camera];
+            scene.render();
+            expect(outputUpdateSpy).toHaveBeenCalledTimes(1);
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(1);
+            expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
+
+            // Subsequent alternating frames with the updated inputs must not upload again.
+            scene.render();
+            expect(outputUpdateSpy).toHaveBeenCalledTimes(1);
+            expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
+
+            // Enabling forceWorldMatrixInstancedBufferUpdate must still repack a warmed same-capacity frozen pass on A -> B,
+            // while preserving manualUpdateOfWorldMatrixInstancedBuffer when manual mode is enabled.
+            scene.unfreezeActiveMeshes();
+            scene.activeCameras = [camera];
+            instA.setEnabled(false);
+            instB.setEnabled(true);
+            scene.render();
+            frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+
+            sourceMesh.forceWorldMatrixInstancedBufferUpdate = true;
+            scene.activeCameras = [camera2];
+            scene.render();
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(5);
+
+            // Manual-buffer mode must NOT be overwritten by automatic repacking even with forceWorldMatrixInstancedBufferUpdate.
+            sourceMesh.manualUpdateOfWorldMatrixInstancedBuffer = true;
+            outputPassStorage.instancesData[16 + 12] = 42;
+            scene.render();
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(42);
+            sourceMesh.manualUpdateOfWorldMatrixInstancedBuffer = false;
+            sourceMesh.forceWorldMatrixInstancedBufferUpdate = false;
+
+            outputUpdateSpy.mockRestore();
+            mainUpdateSpy.mockRestore();
+            outputTarget.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves back-to-front transparent instance sorting on a warmed frozen pass with mixed opaque and transparent submeshes", async () => {
+        const prevSortTransparent = Mesh.INSTANCEDMESH_SORT_TRANSPARENT;
+        Mesh.INSTANCEDMESH_SORT_TRANSPARENT = true;
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("camera1", new Vector3(0, 0, -20), scene);
+            const camera2 = new FreeCamera("camera2", new Vector3(0, 0, -20), scene);
+            camera1.setTarget(Vector3.Zero());
+            camera2.setTarget(Vector3.Zero());
+            scene.activeCamera = camera1;
+
+            const outputTarget = new RenderTargetTexture("outputSort", 64, scene);
+            const sourceMesh = CreatePlane("mixedSource", { size: 1 }, scene);
+            const opaqueMat = new StandardMaterial("opaqueMat", scene);
+            const transparentMat = new StandardMaterial("transparentMat", scene);
+            transparentMat.alpha = 0.5;
+            const multiMat = new MultiMaterial("mixedMulti", scene);
+            multiMat.subMaterials = [opaqueMat, transparentMat];
+            sourceMesh.material = multiMat;
+            sourceMesh.subMeshes = [];
+            const totalVertices = sourceMesh.getTotalVertices();
+            const totalIndices = sourceMesh.getTotalIndices();
+            new SubMesh(0, 0, totalVertices, 0, totalIndices, sourceMesh);
+            new SubMesh(1, 0, totalVertices, 0, totalIndices, sourceMesh);
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            // Registration order is [instNear (z=1), instFar (z=5)]; camera at z=-20 requires back-to-front [instFar (z=5), instNear (z=1)].
+            const instNear = sourceMesh.createInstance("instNear");
+            instNear.position.z = 1;
+            const instFar = sourceMesh.createInstance("instFar");
+            instFar.position.z = 5;
+            const instAlt1 = sourceMesh.createInstance("instAlt1");
+            instAlt1.position.z = 2;
+            const instAlt2 = sourceMesh.createInstance("instAlt2");
+            instAlt2.position.z = 3;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Warm outputTarget pass with [instAlt1, instAlt2] (same count as [instNear, instFar]).
+            // Rendering two unfrozen frames on a mixed opaque+transparent mesh must reuse the sort scratch array without reallocating.
+            instNear.setEnabled(false);
+            instFar.setEnabled(false);
+            instAlt1.setEnabled(true);
+            instAlt2.setEnabled(true);
+            camera1.outputRenderTarget = outputTarget;
+            scene.render();
+
+            const outputPassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[outputTarget.renderPassId];
+            expect(outputPassStorage?.instancesBuffer).toBeTruthy();
+            const firstUnsortedScratch = outputPassStorage._packedUnsortedInstances;
+            expect(firstUnsortedScratch).toBeTruthy();
+
+            scene.render();
+            expect(outputPassStorage._packedUnsortedInstances).toBe(firstUnsortedScratch);
+            expect(outputPassStorage._packedUnsortedInstancesValid).toBe(true);
+
+            // Switch to canvas, enable [instNear, instFar], and freeze active meshes + meshes.
+            camera1.outputRenderTarget = null;
+            instAlt1.setEnabled(false);
+            instAlt2.setEnabled(false);
+            instNear.setEnabled(true);
+            instFar.setEnabled(true);
+            scene.render();
+
+            let frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+
+            const mainPassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[camera1.renderPassId];
+            const transparentDrawZs: Array<[number, number]> = [];
+            const origDraw = sourceMesh._draw;
+            vi.spyOn(sourceMesh, "_draw").mockImplementation(function (this: Mesh, subMesh: SubMesh, fillMode: number, instancesCount?: number) {
+                if (subMesh.materialIndex === 1) {
+                    const storage = (sourceMesh as any)._getInstanceDataStorage();
+                    transparentDrawZs.push([storage.instancesData[16 + 14], storage.instancesData[32 + 14]]);
+                }
+                return origDraw.call(this, subMesh, fillMode, instancesCount);
+            });
+
+            // Render on warmed outputTarget pass while frozen: opaque submesh 0 draws first, then transparent submesh 1 must
+            // still sort and upload back-to-front [z=5, z=1].
+            camera2.outputRenderTarget = outputTarget;
+            scene.activeCameras = [camera2];
+            scene.render();
+            expect(transparentDrawZs).toEqual([[5, 1]]);
+
+            // Alternating both warmed passes while frozen must keep back-to-front order with zero further uploads.
+            const mainUpdateSpy = vi.spyOn(mainPassStorage.instancesBuffer, "updateDirectly");
+            const outputUpdateSpy = vi.spyOn(outputPassStorage.instancesBuffer, "updateDirectly");
+            transparentDrawZs.length = 0;
+            scene.activeCameras = [camera1, camera2];
+            scene.render();
+            scene.render();
+            expect(transparentDrawZs).toEqual([
+                [5, 1],
+                [5, 1],
+                [5, 1],
+                [5, 1],
+            ]);
+            expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
+            expect(outputUpdateSpy).toHaveBeenCalledTimes(0);
+
+            mainUpdateSpy.mockRestore();
+            outputUpdateSpy.mockRestore();
+            outputTarget.dispose();
+        } finally {
+            Mesh.INSTANCEDMESH_SORT_TRANSPARENT = prevSortTransparent;
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("uses the settled output render target in PrePassRenderer clear, shared-output detection, and composition paths on a post-settle swap", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "restoreSingleAttachment").mockImplementation(() => {});
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation(() => {});
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("camera1", new Vector3(0, 0, -5), scene);
+            const camera2 = new FreeCamera("camera2", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("outputA", 64, scene);
+            const outputB = new RenderTargetTexture("outputB", 64, scene);
+            outputA.clearColor = new Color4(0.1, 0.2, 0.3, 1);
+            outputB.clearColor = new Color4(0.9, 0.8, 0.7, 1);
+
+            camera1.outputRenderTarget = outputA;
+            camera2.outputRenderTarget = outputA;
+            scene.activeCameras = [camera1, camera2];
+
+            const prePass = scene.enablePrePassRenderer()!;
+            expect(prePass).toBeTruthy();
+            const composePP = new PassPostProcess("prePassCompose", 1.0, null, undefined, engine, false);
+            const effectConfig = prePass.addEffectConfiguration({
+                name: "testPrePass",
+                enabled: false,
+                texturesRequired: [Constants.PREPASS_COLOR_TEXTURE_TYPE],
+                postProcess: composePP,
+            });
+            prePass.disableGammaTransform = true;
+            prePass.markAsDirty();
+
+            const mesh = CreatePlane("plane", { size: 1 }, scene);
+            const mat = new StandardMaterial("std", scene);
+            mat.setPrePassRenderer = () => {
+                effectConfig.enabled = true;
+                return true;
+            };
+            mesh.material = mat;
+            await vi.waitFor(() => expect(scene.isReady() && composePP.isReady()).toBe(true));
+
+            const clearColors: Array<Color4 | undefined> = [];
+            const clearSpy = vi.spyOn(scene, "_clear").mockImplementation((color?: Color4) => {
+                clearColors.push(color);
+            });
+            const composedTargets: Array<RenderTargetWrapper | null> = [];
+            composePP.onBeforeRenderObservable.add(() => {
+                composedTargets.push(engine._currentRenderTarget);
+            });
+
+            // Swap camera1.outputRenderTarget from outputA -> outputB in onAfterRenderTargetsRenderObservable (after settle).
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                    camera1.outputRenderTarget = outputB;
+                });
+            });
+
+            // Frame 1 (swap frame): camera1 settles on outputA, clears with outputA.clearColor, composes directly to outputA,
+            // and records outputA.uniqueId so overlay camera2 (also on outputA) shares the target without re-clearing.
+            scene.render();
+            expect(prePass.defaultRT._beforeCompositionPostProcesses).toContain(composePP);
+            expect(clearColors).toEqual([outputA.clearColor]);
+            expect(composedTargets).toEqual([outputA.renderTarget, outputA.renderTarget]);
+
+            // Frame 2: camera1 now settles on outputB (distinct from camera2's outputA), so camera1 clears with
+            // outputB.clearColor and composes directly to outputB, and camera2 clears with outputA.clearColor and composes to outputA.
+            clearColors.length = 0;
+            composedTargets.length = 0;
+            scene.render();
+            expect(clearColors).toEqual([outputB.clearColor, outputA.clearColor]);
+            expect(composedTargets).toEqual([outputB.renderTarget, outputA.renderTarget]);
+
+            clearSpy.mockRestore();
+            composePP.dispose();
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.disablePrePassRenderer();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("does not compose a prepass-only camera onto the default framebuffer when its settled output target is replaced and disposed mid-frame", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "restoreSingleAttachment").mockImplementation(() => {});
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation(() => {});
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("outputA", 64, scene);
+            const outputB = new RenderTargetTexture("outputB", 64, scene);
+            const outputC = new RenderTargetTexture("outputC", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            // PrePass-only composition effect with NO camera post-processes.
+            const prePass = scene.enablePrePassRenderer()!;
+            const composePP = new PassPostProcess("prePassOnlyCompose", 1.0, null, undefined, engine, false);
+            const effectConfig = prePass.addEffectConfiguration({
+                name: "prePassOnlyEffect",
+                enabled: false,
+                texturesRequired: [Constants.PREPASS_COLOR_TEXTURE_TYPE],
+                postProcess: composePP,
+            });
+            prePass.disableGammaTransform = true;
+            prePass.markAsDirty();
+
+            const mesh = CreatePlane("plane", { size: 1 }, scene);
+            const mat = new StandardMaterial("std", scene);
+            mat.setPrePassRenderer = () => {
+                effectConfig.enabled = true;
+                return true;
+            };
+            mesh.material = mat;
+            await vi.waitFor(() => expect(scene.isReady() && composePP.isReady()).toBe(true));
+
+            expect(camera._postProcesses).toHaveLength(0);
+            const composedTargets: Array<RenderTargetWrapper | null> = [];
+            composePP.onBeforeRenderObservable.add(() => {
+                composedTargets.push(engine._currentRenderTarget);
+            });
+            const defaultFramebufferDraws: number[] = [];
+            const origDrawElements = engine.drawElementsType;
+            vi.spyOn(engine, "drawElementsType").mockImplementation(function (this: NullEngine, ...args) {
+                if (engine._currentRenderTarget === null) {
+                    defaultFramebufferDraws.push(args[2]);
+                }
+                return origDrawElements.apply(this, args);
+            });
+
+            // Case 1: replace A -> B and dispose A in onAfterRenderTargetsRenderObservable (after settle, before draw).
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                    camera.outputRenderTarget = outputB;
+                    outputA.dispose();
+                });
+            });
+            scene.render();
+            expect(composedTargets).toEqual([]);
+            expect(defaultFramebufferDraws).toEqual([]);
+
+            // Case 2: replace B -> C and dispose B in onAfterDrawPhaseObservable (after prepass draw, right before _afterDraw/_directRender).
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onAfterDrawPhaseObservable.addOnce(() => {
+                    camera.outputRenderTarget = outputC;
+                    outputB.dispose();
+                });
+            });
+            scene.render();
+            expect(composedTargets).toEqual([]);
+            expect(defaultFramebufferDraws).toEqual([]);
+
+            // Frame 3: settles cleanly on outputC and composes directly to outputC.renderTarget (never default framebuffer).
+            scene.render();
+            expect(composedTargets).toEqual([outputC.renderTarget]);
+            expect(defaultFramebufferDraws).toEqual([]);
+
+            composePP.dispose();
+            outputC.dispose();
+        } finally {
+            scene.disablePrePassRenderer();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps G-buffer and color draw on the same settled pass when a custom render target re-enables PrePassRenderer mid-frame", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "restoreSingleAttachment").mockImplementation(() => {});
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation(() => {});
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(engine);
+        const renderer = scene.enableGeometryBufferRenderer()!;
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            camera.renderPassId = engine.createRenderPassId("cameraPass");
+            const outputTarget = new RenderTargetTexture("outputTarget", 64, scene);
+            camera.outputRenderTarget = outputTarget;
+            scene.activeCamera = camera;
+
+            // Pre-register PrePassRendererComponent then disable PrePassRenderer before the frame settles.
+            scene.enablePrePassRenderer();
+            scene.disablePrePassRenderer();
+
+            const mesh = CreatePlane("plane", { size: 1 }, scene);
+            const subMesh = mesh.subMeshes[0];
+            const stdMat = new StandardMaterial("std", scene);
+            const bgMat = new BackgroundMaterial("bg", scene);
+            mesh.material = stdMat;
+            mesh.setMaterialForRenderPass(outputTarget.renderPassId, stdMat);
+            mesh.setMaterialForRenderPass(camera.renderPassId, bgMat);
+
+            const customTrigger = new RenderTargetTexture("trigger", 32, scene);
+            customTrigger.renderList = [];
+            const renderOrder: string[] = [];
+            customTrigger.onBeforeRenderObservable.addOnce(() => {
+                renderOrder.push("trigger");
+                scene.enablePrePassRenderer();
+            });
+            // Queue customTrigger ahead of GeometryBufferRenderer (which registers at step 5) so customTrigger runs
+            // after pass settlement in _renderForCamera and BEFORE the G-buffer renders.
+            scene._gatherRenderTargetsStage.registerStep(0, customTrigger as any, (renderTargets) => {
+                renderTargets.push(customTrigger);
+            });
+
+            await vi.waitFor(() => expect(scene.isReady() && bgMat.isReadyForSubMesh(mesh, subMesh, false) && renderer.isReady(subMesh, false)).toBe(true));
+
+            const gbrPassId = renderer.getGBuffer().renderPassId;
+            let prePassAttachedAtGBufferDraw = false;
+            let gbrDefinesAtDraw = "";
+            let colorDrawPass = -1;
+            let colorDrawMaterial: unknown = null;
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                if (sm === subMesh) {
+                    if (engine.currentRenderPassId === gbrPassId) {
+                        renderOrder.push("gbuffer");
+                        prePassAttachedAtGBufferDraw = Boolean(scene.prePassRenderer);
+                        gbrDefinesAtDraw = String(sm._getDrawWrapper(gbrPassId)?.defines ?? "");
+                    } else {
+                        renderOrder.push("color");
+                        colorDrawPass = engine.currentRenderPassId;
+                        colorDrawMaterial = sm.getMaterial();
+                    }
+                }
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Frame 1: settles on outputTarget.renderPassId (StandardMaterial); customTrigger runs after settle and BEFORE
+            // G-buffer to re-enable PrePassRenderer. At the G-buffer draw, prePassRenderer is already attached, yet both
+            // G-buffer and color draw stay on the settled outputTarget.renderPassId (StandardMaterial).
+            scene.render();
+            expect(renderOrder).toEqual(["trigger", "gbuffer", "color"]);
+            expect(prePassAttachedAtGBufferDraw).toBe(true);
+            expect(gbrDefinesAtDraw).toContain("#define SCENE_MRT_COUNT");
+            expect(gbrDefinesAtDraw).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+            expect(colorDrawPass).toBe(outputTarget.renderPassId);
+            expect(colorDrawMaterial).toBe(stdMat);
+
+            // Frame 2: PrePassRenderer is active before settle, so both G-buffer and color draw switch together to camera.renderPassId (BackgroundMaterial).
+            renderOrder.length = 0;
+            prePassAttachedAtGBufferDraw = false;
+            gbrDefinesAtDraw = "";
+            colorDrawPass = -1;
+            colorDrawMaterial = null;
+            scene.render();
+            expect(renderOrder).toEqual(["gbuffer", "color"]);
+            expect(prePassAttachedAtGBufferDraw).toBe(true);
+            expect(gbrDefinesAtDraw).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+            expect(colorDrawPass).toBe(camera.renderPassId);
+            expect(colorDrawMaterial).toBe(bgMat);
+
+            customTrigger.dispose();
+            outputTarget.dispose();
+        } finally {
+            scene.disablePrePassRenderer();
+            renderer.dispose();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("does not fall back to the default framebuffer when a post-settle swap replaces and disposes the settled output target", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("outputA", 64, scene);
+            const outputB = new RenderTargetTexture("outputB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("plane", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("std", scene);
+            const passPostProcess = new PassPostProcess("pass", 1.0, camera);
+            await vi.waitFor(() => expect(scene.isReady() && passPostProcess.isReady()).toBe(true));
+
+            const drawTargets: Array<RenderTargetWrapper | null> = [];
+            const origDrawElements = engine.drawElementsType;
+            const origDrawArrays = engine.drawArraysType;
+            vi.spyOn(engine, "drawElementsType").mockImplementation(function (this: NullEngine, ...args) {
+                drawTargets.push(engine._currentRenderTarget);
+                return origDrawElements.apply(this, args);
+            });
+            vi.spyOn(engine, "drawArraysType").mockImplementation(function (this: NullEngine, ...args) {
+                drawTargets.push(engine._currentRenderTarget);
+                return origDrawArrays.apply(this, args);
+            });
+
+            const presentedTargets: Array<RenderTargetWrapper | null> = [];
+            passPostProcess.onBeforeRenderObservable.add(() => {
+                presentedTargets.push(engine._currentRenderTarget);
+            });
+            const drawnToBackbuffer: boolean[] = [];
+            mesh.onBeforeRenderObservable.add(() => {
+                drawnToBackbuffer.push(engine._currentRenderTarget === null);
+            });
+
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                    camera.outputRenderTarget = outputB;
+                    outputA.dispose();
+                });
+            });
+
+            // Frame 1: outputA was replaced with outputB and disposed mid-frame -> must NOT draw or present to the backbuffer (null).
+            drawTargets.length = 0;
+            scene.render();
+            expect(presentedTargets).toEqual([]);
+            expect(drawnToBackbuffer).toEqual([]);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
+
+            // Frame 2: settles cleanly on outputB and presents to outputB.renderTarget without drawing to the backbuffer.
+            drawTargets.length = 0;
+            scene.render();
+            expect(presentedTargets).toEqual([outputB.renderTarget]);
+            expect(drawnToBackbuffer).toEqual([false]);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
+
+            // Without any camera post-process, swapping and disposing the settled output target in onBeforeDrawPhaseObservable
+            // must skip mesh submission AND _afterCameraDrawStage drawing steps (such as lens flares and effect layers)
+            // rather than drawing onto the default framebuffer, while still running stencil-state cleanup.
+            passPostProcess.dispose(camera);
+            expect(camera._postProcesses.filter(Boolean)).toHaveLength(0);
+            const highlightLayer = new HighlightLayer("hl", scene);
+            highlightLayer.addMesh(mesh, Color3.Green());
+            const lensFlareSystem = new LensFlareSystem("lensFlare", mesh, scene);
+            const lensFlare = new LensFlare(0.2, 0, Color3.White(), "", lensFlareSystem);
+            await vi.waitFor(() => expect(scene.isReady() && lensFlare._drawWrapper?.effect?.isReady() && highlightLayer.isReady(mesh.subMeshes[0], false)).toBe(true));
+
+            const outputC = new RenderTargetTexture("outputC", 64, scene);
+            const lensFlareRenderSpy = vi.spyOn(lensFlareSystem, "render");
+            const highlightLayerRenderSpy = vi.spyOn(highlightLayer, "render");
+            let stencilEnabledBeforeDraw = false;
+            expect(engine.getStencilBuffer()).toBe(false);
+
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onBeforeDrawPhaseObservable.addOnce(() => {
+                    stencilEnabledBeforeDraw = engine.getStencilBuffer();
+                    camera.outputRenderTarget = outputC;
+                    outputB.dispose();
+                });
+            });
+
+            // Frame 3: outputB was replaced with outputC and disposed in onBeforeDrawPhaseObservable -> zero draws may
+            // target the default framebuffer (null), lens flares and highlight layer must not compose, and stencil state must be restored.
+            drawTargets.length = 0;
+            lensFlareRenderSpy.mockClear();
+            highlightLayerRenderSpy.mockClear();
+            scene.render();
+            expect(stencilEnabledBeforeDraw).toBe(true);
+            expect(engine.getStencilBuffer()).toBe(false);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
+            expect(lensFlareRenderSpy).not.toHaveBeenCalled();
+            expect(highlightLayerRenderSpy).not.toHaveBeenCalled();
+
+            // Frame 4: settles cleanly on outputC and draws mesh, highlight layer, and lens flare into outputC.renderTarget.
+            drawTargets.length = 0;
+            lensFlareRenderSpy.mockClear();
+            highlightLayerRenderSpy.mockClear();
+            scene.render();
+            expect(engine.getStencilBuffer()).toBe(false);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
+            expect(lensFlareRenderSpy).toHaveBeenCalledTimes(1);
+            expect(lensFlareRenderSpy).toHaveReturnedWith(true);
+            expect(highlightLayerRenderSpy).toHaveBeenCalledTimes(1);
+            expect(drawTargets.filter((target) => target === outputC.renderTarget).length).toBeGreaterThanOrEqual(3);
+
+            lensFlareSystem.dispose();
+            highlightLayer.dispose();
+            outputC.dispose();
+            await vi.dynamicImportSettled();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps BoundingBoxRenderer.renderList bounded across repeated render-pass switches under frozen active meshes", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("camera1", new Vector3(0, 0, -5), scene);
+            const camera2 = new FreeCamera("camera2", new Vector3(0, 0, -5), scene);
+            const outputTarget = new RenderTargetTexture("outputTarget", 64, scene);
+            camera2.outputRenderTarget = outputTarget;
+            scene.activeCameras = [camera1, camera2];
+            scene.activeCamera = camera1;
+
+            const mesh = CreatePlane("plane", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("std", scene);
+            mesh.showSubMeshesBoundingBox = true;
+            const bbRenderer = scene.getBoundingBoxRenderer();
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            let frozen = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozen = true;
+            });
+            expect(frozen).toBe(true);
+
+            // Calling freezeActiveMeshes() a second time while already frozen must preserve the captured submesh selection.
+            let frozenAgain = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozenAgain = true;
+            });
+            expect(frozenAgain).toBe(true);
+
+            const initialCount = bbRenderer.renderList.length;
+            expect(initialCount).toBe(1);
+
+            // Render multiple frames alternating two cameras with distinct pass IDs: the pass rebuilds every camera
+            // render without replaying _evaluateSubMeshStage, so renderList.length must stay bounded at 1.
+            for (let f = 0; f < 4; f++) {
+                scene.render();
+                expect(bbRenderer.renderList.length).toBe(initialCount);
+            }
+
+            outputTarget.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps frozen submesh replacements drawable after switching camera output render passes without dropping pass-skipped submeshes", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("frozenReplaceA", 64, scene);
+            const outputB = new RenderTargetTexture("frozenReplaceB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const meshA = CreatePlane("replacedMesh", { size: 1 }, scene);
+            const matA = new StandardMaterial("matA", scene);
+            meshA.material = matA;
+
+            const meshB = CreatePlane("overrideMesh", { size: 1 }, scene);
+            meshB.position.x = 1.5;
+            const matB = new StandardMaterial("matB", scene);
+            meshB.material = matB;
+            // Skip meshB only on pass A via a MultiMaterial override with a null submaterial; pass B restores matB.
+            const skipMultiMat = new MultiMaterial("skipPassAMulti", scene);
+            skipMultiMat.subMaterials = [null];
+            meshB.setMaterialForRenderPass(outputA.renderPassId, skipMultiMat);
+            meshB.setMaterialForRenderPass(outputB.renderPassId, matB);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Freeze on pass A (meshB is skipped by pass A's null MultiMaterial submaterial, yet remains in _frozenSubMeshes).
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDrawA = meshA._draw;
+            const origDrawB = meshB._draw;
+            vi.spyOn(meshA, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawA.call(this, sm, fillMode, instancesCount);
+            });
+            vi.spyOn(meshB, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawB.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Replace meshA's submeshes while frozen via setIndices() and render on pass A first.
+            const oldSubMesh = meshA.subMeshes[0];
+            meshA.setIndices([0, 1, 2, 0, 2, 3]);
+            const replacementSubMesh = meshA.subMeshes[0];
+            expect(replacementSubMesh).not.toBe(oldSubMesh);
+
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(replacementSubMesh);
+            expect(drawnSubMeshes).not.toContain(oldSubMesh);
+            expect(drawnSubMeshes).not.toContain(meshB.subMeshes[0]);
+
+            // Switch to pass B: both the replacement submesh on meshA and the previously pass-A-skipped meshB must draw.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(replacementSubMesh);
+            expect(drawnSubMeshes).toContain(meshB.subMeshes[0]);
+
+            // Replace again via subdivide(2) on pass B and immediately switch back to pass A before another pass-B render.
+            meshA.subdivide(2);
+            const subdividedSubMeshes = meshA.subMeshes.slice();
+            expect(subdividedSubMeshes.length).toBeGreaterThan(1);
+            camera.outputRenderTarget = outputA;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            for (const sub of subdividedSubMeshes) {
+                expect(drawnSubMeshes).toContain(sub);
+            }
+            expect(drawnSubMeshes).not.toContain(meshB.subMeshes[0]);
+
+            // Replace pass-A-skipped meshB while on pass A (where meshB is not queued): it still skips pass A,
+            // and its replacement submesh must draw after switching back to pass B.
+            const oldSubMeshB = meshB.subMeshes[0];
+            meshB.setIndices([0, 1, 2, 0, 2, 3]);
+            const replacementSubMeshB = meshB.subMeshes[0];
+            expect(replacementSubMeshB).not.toBe(oldSubMeshB);
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(replacementSubMeshB);
+
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(replacementSubMeshB);
+            expect(drawnSubMeshes).not.toContain(oldSubMeshB);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("clears retained sort-scratch instance references when a mesh switches from transparent back to opaque while reusing the array", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        const previousSortTransparent = Mesh.INSTANCEDMESH_SORT_TRANSPARENT;
+        Mesh.INSTANCEDMESH_SORT_TRANSPARENT = true;
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("sortedInstanced", { size: 1 }, scene);
+            const mat = new StandardMaterial("transMat", scene);
+            mat.alpha = 0.5;
+            mesh.material = mat;
+
+            const inst1 = mesh.createInstance("inst1");
+            const inst2 = mesh.createInstance("inst2");
+            inst1.position.z = 1;
+            inst2.position.z = 3;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1 (transparent): populates the reusable _packedUnsortedInstances scratch array.
+            scene.render();
+            const ds = (mesh as any)._instanceDataStorage;
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            const scratchArray = storage._packedUnsortedInstances;
+            expect(Array.isArray(scratchArray)).toBe(true);
+            expect(storage._packedUnsortedInstancesValid).toBe(true);
+            expect(scratchArray.length).toBe(2);
+
+            // Switch to opaque and dispose inst2: the next opaque pack must clear the scratch entries while reusing the same array object.
+            mat.alpha = 1;
+            inst2.dispose();
+            scene.render();
+            expect(storage._packedUnsortedInstancesValid).toBe(false);
+            expect(storage._packedUnsortedInstances).toBe(scratchArray);
+            expect(scratchArray.length).toBe(0);
+        } finally {
+            Mesh.INSTANCEDMESH_SORT_TRANSPARENT = previousSortTransparent;
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps unready and throwing frozen replacements pending across render-pass switches until accepted", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("pendingReplaceA", 64, scene);
+            const outputB = new RenderTargetTexture("pendingReplaceB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const meshA = CreatePlane("unreadyQueuedMesh", { size: 1 }, scene);
+            meshA.material = new StandardMaterial("unreadyMatA", scene);
+
+            const meshB = CreatePlane("passSkippedMesh", { size: 1 }, scene);
+            meshB.position.x = 1.5;
+            const matB = new StandardMaterial("unreadyMatB", scene);
+            meshB.material = matB;
+            const skipMultiMat = new MultiMaterial("pendingSkipMulti", scene);
+            skipMultiMat.subMaterials = [null];
+            meshB.setMaterialForRenderPass(outputA.renderPassId, skipMultiMat);
+            meshB.setMaterialForRenderPass(outputB.renderPassId, matB);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDrawA = meshA._draw;
+            const origDrawB = meshB._draw;
+            vi.spyOn(meshA, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawA.call(this, sm, fillMode, instancesCount);
+            });
+            vi.spyOn(meshB, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawB.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Render pass A first so the active queues are on pass A and meshB is genuinely pass-skipped (not queued)
+            // before testing unready replacement of both queued meshA and selection-only meshB.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(meshA.subMeshes[0]);
+            expect(drawnSubMeshes).not.toContain(meshB.subMeshes[0]);
+            const queuedSubMeshesOnPassA = (
+                scene as unknown as { _renderingManager: { renderingGroups: Array<{ _queues: Array<{ data: SubMesh[]; length: number }> }> } }
+            )._renderingManager.renderingGroups.flatMap((group) => (group ? group._queues.flatMap((queue) => queue.data.slice(0, queue.length)) : []));
+            expect(queuedSubMeshesOnPassA).toContain(meshA.subMeshes[0]);
+            expect(queuedSubMeshesOnPassA).not.toContain(meshB.subMeshes[0]);
+
+            // 1. Unready replacements (both queued meshA and pass-skipped meshB) must stay unqueued across a pass switch.
+            let ready = false;
+            const origReadyA = meshA.isReady;
+            const origReadyB = meshB.isReady;
+            vi.spyOn(meshA, "isReady").mockImplementation((completeCheck?: boolean) => ready && origReadyA.call(meshA, completeCheck));
+            vi.spyOn(meshB, "isReady").mockImplementation((completeCheck?: boolean) => ready && origReadyB.call(meshB, completeCheck));
+
+            meshA.setIndices([0, 1, 2, 0, 2, 3]);
+            meshB.setIndices([0, 1, 2, 0, 2, 3]);
+            const unreadySubA = meshA.subMeshes[0];
+            const unreadySubB = meshB.subMeshes[0];
+
+            // Rejected on pass A: neither draws.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(unreadySubA);
+            expect(drawnSubMeshes).not.toContain(unreadySubB);
+
+            // Switch to pass B while still unready: pass rebuild must not requeue rejected replacements.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(unreadySubA);
+            expect(drawnSubMeshes).not.toContain(unreadySubB);
+
+            // Once ready on pass B, both replacements are accepted and draw.
+            ready = true;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(unreadySubA);
+            expect(drawnSubMeshes).toContain(unreadySubB);
+
+            // 2. A one-time exception in getActiveSubMeshCandidates for a pass-skipped mesh must preserve its replacement marker.
+            camera.outputRenderTarget = outputA;
+            scene.render();
+
+            meshB.setIndices([0, 1, 2, 0, 2, 3]);
+            const retriedSubB = meshB.subMeshes[0];
+            expect(retriedSubB).not.toBe(unreadySubB);
+
+            const origGetCandidates = scene.getActiveSubMeshCandidates;
+            let throwOnce = true;
+            scene.getActiveSubMeshCandidates = (mesh) => {
+                if (mesh === meshB && throwOnce) {
+                    throwOnce = false;
+                    throw new Error("one-time candidate selector failure");
+                }
+                return origGetCandidates(mesh);
+            };
+
+            try {
+                expect(() => scene.render()).toThrow("one-time candidate selector failure");
+                expect(throwOnce).toBe(false);
+
+                // Switching to pass B retries the pending replacement and draws the new submesh.
+                camera.outputRenderTarget = outputB;
+                drawnSubMeshes.length = 0;
+                scene.render();
+                expect(drawnSubMeshes).toContain(retriedSubB);
+            } finally {
+                scene.getActiveSubMeshCandidates = origGetCandidates;
+            }
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("captures a fresh frozen submesh selection on an empty-to-populated re-freeze across render-pass switches", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("emptyRefreezeA", 64, scene);
+            const outputB = new RenderTargetTexture("emptyRefreezeB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("delayedMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("delayedMat", scene);
+            mesh.setEnabled(false);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // First freeze sees no active meshes.
+            scene.freezeActiveMeshes();
+            expect(scene.getActiveMeshes().length).toBe(0);
+
+            // Enable the mesh and explicitly re-freeze: full evaluation runs and must capture the new selection.
+            mesh.setEnabled(true);
+            scene.freezeActiveMeshes();
+            expect(scene.getActiveMeshes().length).toBe(1);
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            // Switching output passes must draw the newly frozen mesh rather than retaining the initial empty set.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            // A subsequent re-freeze that takes the early return must keep the populated selection intact.
+            scene.freezeActiveMeshes();
+            camera.outputRenderTarget = outputA;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it.each([
+        { label: "BackwardCompatible", priority: ScenePerformancePriority.BackwardCompatible },
+        { label: "Aggressive", priority: ScenePerformancePriority.Aggressive },
+    ])("avoids frozen-selection scans and unrelated scene submesh updates on steady multi-camera pass switches ($label)", async ({ priority }) => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = priority;
+            const camera1 = new FreeCamera("steadyCam1", new Vector3(0, 0, -5), scene);
+            const camera2 = new FreeCamera("steadyCam2", new Vector3(0, 0, -5), scene);
+            const outputTarget = new RenderTargetTexture("steadyPassTarget", 64, scene);
+            camera2.outputRenderTarget = outputTarget;
+            scene.activeCameras = [camera1, camera2];
+            scene.activeCamera = camera1;
+
+            const activeMesh = CreatePlane("activeSteadyMesh", { size: 1 }, scene);
+            activeMesh.material = new StandardMaterial("activeSteadyMat", scene);
+
+            const passBOnlyMesh = CreatePlane("passBOnlySteadyMesh", { size: 1 }, scene);
+            passBOnlyMesh.position.x = 1.5;
+            const passBMat = new StandardMaterial("passBSteadyMat", scene);
+            passBOnlyMesh.material = passBMat;
+            const skipCam1Mat = new MultiMaterial("skipCam1Multi", scene);
+            skipCam1Mat.subMaterials = [null];
+            passBOnlyMesh.setMaterialForRenderPass(camera1.renderPassId, skipCam1Mat);
+            passBOnlyMesh.setMaterialForRenderPass(outputTarget.renderPassId, passBMat);
+
+            const unrelatedMesh = CreatePlane("unrelatedSteadyMesh", { size: 1 }, scene);
+            unrelatedMesh.material = new StandardMaterial("unrelatedSteadyMat", scene);
+            unrelatedMesh.setEnabled(false);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const frozenSelection = (scene as unknown as { _frozenSubMeshes: Set<SubMesh> })._frozenSubMeshes;
+            expect(frozenSelection).toBeInstanceOf(Set);
+            let selectionIterations = 0;
+            const origIterator = frozenSelection[Symbol.iterator];
+            frozenSelection[Symbol.iterator] = function (this: Set<SubMesh>) {
+                selectionIterations++;
+                return origIterator.call(this);
+            };
+
+            const unrelatedSubMesh = unrelatedMesh.subMeshes[0];
+            let unrelatedMaskValue = unrelatedSubMesh._queuedMask;
+            let unrelatedMaskWrites = 0;
+            Object.defineProperty(unrelatedSubMesh, "_queuedMask", {
+                configurable: true,
+                get: () => unrelatedMaskValue,
+                set: (value: number) => {
+                    unrelatedMaskWrites++;
+                    unrelatedMaskValue = value;
+                },
+            });
+            let unrelatedDispatchedValue = unrelatedSubMesh._wasDispatched;
+            let unrelatedDispatchedWrites = 0;
+            Object.defineProperty(unrelatedSubMesh, "_wasDispatched", {
+                configurable: true,
+                get: () => unrelatedDispatchedValue,
+                set: (value: boolean) => {
+                    unrelatedDispatchedWrites++;
+                    unrelatedDispatchedValue = value;
+                },
+            });
+
+            const renderingManager = (scene as unknown as { _renderingManager: { maintainStateBetweenFrames: boolean } })._renderingManager;
+            const maintainStateSetterSpy = vi.spyOn(renderingManager, "maintainStateBetweenFrames", "set");
+
+            const drawPasses: number[] = [];
+            const passBOnlyDrawPasses: number[] = [];
+            const origDraw = activeMesh._draw;
+            const origDrawPassB = passBOnlyMesh._draw;
+            vi.spyOn(activeMesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawPasses.push(engine.currentRenderPassId);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+            vi.spyOn(passBOnlyMesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                passBOnlyDrawPasses.push(engine.currentRenderPassId);
+                return origDrawPassB.call(this, sm, fillMode, instancesCount);
+            });
+
+            for (let frame = 0; frame < 3; frame++) {
+                scene.render();
+            }
+
+            expect(maintainStateSetterSpy).not.toHaveBeenCalled();
+            expect(selectionIterations).toBe(0);
+            expect(unrelatedMaskWrites).toBe(0);
+            expect(unrelatedDispatchedWrites).toBe(0);
+            expect(drawPasses).toEqual([
+                camera1.renderPassId,
+                outputTarget.renderPassId,
+                camera1.renderPassId,
+                outputTarget.renderPassId,
+                camera1.renderPassId,
+                outputTarget.renderPassId,
+            ]);
+            expect(passBOnlyDrawPasses).toEqual([outputTarget.renderPassId, outputTarget.renderPassId, outputTarget.renderPassId]);
+
+            outputTarget.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("retries a frozen selection-only replacement retired by a sibling material callback during the same refresh", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("midRefreshCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("midRefreshA", 64, scene);
+            const outputB = new RenderTargetTexture("midRefreshB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("midRefreshMesh", { size: 1 }, scene);
+            mesh.subdivide(2);
+            expect(mesh.subMeshes.length).toBe(2);
+            mesh.subMeshes[0].materialIndex = 0;
+            mesh.subMeshes[1].materialIndex = 1;
+
+            const mat0 = new StandardMaterial("midRefreshMat0", scene);
+            const siblingMat = new StandardMaterial("midRefreshSiblingMat", scene);
+            const passAMulti = new MultiMaterial("midRefreshPassAMulti", scene);
+            passAMulti.subMaterials = [null, siblingMat];
+            const passBMulti = new MultiMaterial("midRefreshPassBMulti", scene);
+            passBMulti.subMaterials = [mat0, siblingMat];
+            mesh.material = passBMulti;
+            mesh.setMaterialForRenderPass(outputA.renderPassId, passAMulti);
+            mesh.setMaterialForRenderPass(outputB.renderPassId, passBMulti);
+            mesh.computeWorldMatrix(true);
+            mesh.refreshBoundingInfo();
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Render pass A first so subMeshes[0] is selection-only (skipped by null slot) and subMeshes[1] is queued.
+            const initialSub0 = mesh.subMeshes[0];
+            const siblingSub1 = mesh.subMeshes[1];
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(initialSub0);
+            expect(drawnSubMeshes).toContain(siblingSub1);
+
+            // Replace selection-only sub0 with sub0Mid; during the same refresh, siblingMat's getRenderTargetTextures
+            // callback disposes sub0Mid (before its release bit is claimed) and installs live successor sub0Live.
+            const { verticesStart, verticesCount, indexStart, indexCount } = initialSub0;
+            initialSub0.dispose();
+            const sub0Mid = new SubMesh(0, verticesStart, verticesCount, indexStart, indexCount, mesh, mesh, false);
+            mesh.subMeshes.splice(mesh.subMeshes.indexOf(sub0Mid), 1);
+            mesh.subMeshes.unshift(sub0Mid);
+
+            let sub0Live: SubMesh | null = null;
+            let retiredOnce = false;
+            vi.spyOn(siblingMat, "hasRenderTargetTextures", "get").mockReturnValue(true);
+            const origGetRtts = siblingMat.getRenderTargetTextures;
+            siblingMat.getRenderTargetTextures = () => {
+                if (!retiredOnce && sub0Mid._queuedMask === 0) {
+                    retiredOnce = true;
+                    sub0Mid.dispose();
+                    sub0Live = new SubMesh(0, verticesStart, verticesCount, indexStart, indexCount, mesh, mesh, false);
+                    mesh.subMeshes.splice(mesh.subMeshes.indexOf(sub0Live), 1);
+                    mesh.subMeshes.unshift(sub0Live);
+                }
+                return origGetRtts ? origGetRtts.call(siblingMat) : ({ length: 0, data: [] } as any);
+            };
+
+            // Refresh on pass A: sub0Mid is captured then retired mid-refresh, keeping mesh pending for retry.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(retiredOnce).toBe(true);
+            expect(sub0Live).not.toBeNull();
+            expect(drawnSubMeshes).toContain(siblingSub1);
+            expect(drawnSubMeshes).not.toContain(sub0Mid);
+
+            // Switch to pass B: the pending retry captures and draws live successor sub0Live alongside siblingSub1.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(sub0Live);
+            expect(drawnSubMeshes).toContain(siblingSub1);
+            expect(drawnSubMeshes).not.toContain(sub0Mid);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves an unchanged attached sibling in the frozen selection when getActiveSubMeshCandidates temporarily omits it during a partial replacement", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("partialReplaceCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("partialReplaceA", 64, scene);
+            const outputB = new RenderTargetTexture("partialReplaceB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("partialReplaceMesh", { size: 1 }, scene);
+            mesh.subdivide(2);
+            expect(mesh.subMeshes.length).toBe(2);
+            mesh.subMeshes[0].materialIndex = 0;
+            mesh.subMeshes[1].materialIndex = 1;
+            const multiMat = new MultiMaterial("partialReplaceMulti", scene);
+            multiMat.subMaterials = [new StandardMaterial("partialReplaceMat0", scene), new StandardMaterial("partialReplaceMat1", scene)];
+            mesh.material = multiMat;
+            mesh.computeWorldMatrix(true);
+            mesh.refreshBoundingInfo();
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            const oldSub0 = mesh.subMeshes[0];
+            const unchangedSub1 = mesh.subMeshes[1];
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(oldSub0);
+            expect(drawnSubMeshes).toContain(unchangedSub1);
+
+            // Replace only oldSub0 while temporarily omitting unchangedSub1 from getActiveSubMeshCandidates during the refresh.
+            const { verticesStart, verticesCount, indexStart, indexCount } = oldSub0;
+            oldSub0.dispose();
+            const newSub0 = new SubMesh(0, verticesStart, verticesCount, indexStart, indexCount, mesh, mesh, false);
+            const origGetCandidates = scene.getActiveSubMeshCandidates;
+            scene.getActiveSubMeshCandidates = (candidateMesh) => {
+                if (candidateMesh === mesh) {
+                    return { data: [newSub0], length: 1 };
+                }
+                return origGetCandidates(candidateMesh);
+            };
+            try {
+                drawnSubMeshes.length = 0;
+                scene.render();
+                expect(drawnSubMeshes).toContain(newSub0);
+            } finally {
+                scene.getActiveSubMeshCandidates = origGetCandidates;
+            }
+
+            // Switching to pass B must still draw both newSub0 and the unchanged attached sibling unchangedSub1.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(newSub0);
+            expect(drawnSubMeshes).toContain(unchangedSub1);
+            expect(drawnSubMeshes).not.toContain(oldSub0);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("draws a newly added sprite manager in the camera pass on an Aggressive pass switch even after a sprite-enabled RTT renders it first", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+            const camera = new FreeCamera("spriteAggressiveCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("spriteAggressiveA", 64, scene);
+            const outputB = new RenderTargetTexture("spriteAggressiveB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("spriteAggressiveMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("spriteAggressiveMat", scene);
+
+            const spriteRtt = new RenderTargetTexture("spriteEnabledRtt", 64, scene);
+            spriteRtt.renderSprites = true;
+            spriteRtt.renderList = [mesh];
+            camera.customRenderTargets.push(spriteRtt);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            // Frame 1 on pass A before the sprite manager exists so it is absent from scene._renderingManager's old queues.
+            scene.render();
+
+            // Add a new sprite manager after Frame 1, then switch to pass B in Aggressive mode.
+            const spriteManager = new SpriteManager("lateSpriteMgr", "", 1, 16, scene);
+            new Sprite("lateSprite", spriteManager);
+            const spriteRenderPassIds: number[] = [];
+            vi.spyOn(spriteManager, "render").mockImplementation(() => {
+                spriteRenderPassIds.push(engine.currentRenderPassId);
+            });
+            const beginRebuildSpy = vi.spyOn((scene as unknown as { _renderingManager: { _beginPassRebuild: () => void } })._renderingManager, "_beginPassRebuild");
+
+            // Frame 2 on pass B: _rebuildActiveMeshesForRenderPass runs first, then camera.customRenderTargets renders
+            // spriteRtt first (setting the sprite manager's shared _wasDispatched flag), and the camera pass on outputB
+            // must still dispatch and draw it in scene._renderingManager's own queue.
+            camera.outputRenderTarget = outputB;
+            spriteRenderPassIds.length = 0;
+            scene.render();
+            expect(beginRebuildSpy).toHaveBeenCalledTimes(1);
+            expect(spriteRenderPassIds).toEqual([spriteRtt.renderPassId, outputB.renderPassId]);
+
+            // Frame 3 (steady Aggressive state on outputB): must still draw once in spriteRtt and once in outputB (no duplicates).
+            spriteRenderPassIds.length = 0;
+            scene.render();
+            expect(spriteRenderPassIds).toEqual([spriteRtt.renderPassId, outputB.renderPassId]);
+
+            spriteManager.dispose();
+            spriteRtt.dispose();
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("does not leave a submesh marked dispatched when an Aggressive pass rebuild throws during queue insertion", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+            const camera = new FreeCamera("throwRebuildCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("throwRebuildA", 64, scene);
+            const outputB = new RenderTargetTexture("throwRebuildB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("throwRebuildMesh", { size: 1 }, scene);
+            const matA = new StandardMaterial("throwRebuildMatA", scene);
+            const matB = new StandardMaterial("throwRebuildMatB", scene);
+            mesh.material = matA;
+            mesh.setMaterialForRenderPass(outputA.renderPassId, matA);
+            mesh.setMaterialForRenderPass(outputB.renderPassId, matB);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Frame 1 on pass A: submesh is queued and drawn.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            // Frame 2: swap to outputB inside _renderForCamera's onBeforeRenderTargetsRenderObservable so
+            // _rebuildActiveMeshesForRenderPass runs in Aggressive mode while matB.needAlphaBlendingForMesh throws once.
+            const beginRebuildSpy = vi.spyOn((scene as unknown as { _renderingManager: { _beginPassRebuild: () => void } })._renderingManager, "_beginPassRebuild");
+            let throwOnce = true;
+            const origNeedAlpha = matB.needAlphaBlendingForMesh;
+            vi.spyOn(matB, "needAlphaBlendingForMesh").mockImplementation((m) => {
+                if (throwOnce) {
+                    throwOnce = false;
+                    throw new Error("one-shot pass material failure");
+                }
+                return origNeedAlpha.call(matB, m);
+            });
+            let inCameraRender = false;
+            const beforeCamObs = scene.onBeforeCameraRenderObservable.add(() => {
+                inCameraRender = true;
+            });
+            let switchToB = true;
+            const switchObs = scene.onBeforeRenderTargetsRenderObservable.add(() => {
+                if (inCameraRender && switchToB) {
+                    switchToB = false;
+                    camera.outputRenderTarget = outputB;
+                }
+            });
+
+            drawnSubMeshes.length = 0;
+            expect(() => scene.render()).toThrow("one-shot pass material failure");
+            scene.onBeforeCameraRenderObservable.remove(beforeCamObs);
+            scene.onBeforeRenderTargetsRenderObservable.remove(switchObs);
+            expect(beginRebuildSpy).toHaveBeenCalledTimes(1);
+            expect(throwOnce).toBe(false);
+            expect(mesh.subMeshes[0]._wasDispatched).toBe(false);
+
+            // Frame 3 on the same pass B (with Aggressive queue retention still enabled): submesh must dispatch and draw.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+            expect(mesh.subMeshes[0]._wasDispatched).toBe(true);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
+function IsBalanced(expression: string): boolean {
+    let depth = 0;
+    for (const c of expression) {
+        depth += c === "(" ? 1 : c === ")" ? -1 : 0;
+        if (depth < 0) {
+            return false;
+        }
+    }
+    return depth === 0;
+}
+
+function HasTopLevelComma(expression: string): boolean {
+    let depth = 0;
+    for (const c of expression) {
+        depth += c === "(" ? 1 : c === ")" ? -1 : 0;
+        if (c === "," && depth === 0) {
+            return true;
+        }
+    }
+    return false;
+}

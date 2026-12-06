@@ -41,9 +41,9 @@ import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 
-function GetCameraOutput(camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
+function GetCameraOutput(scene: Scene, camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
     // The composition shader is single-view. A multiview attachment requires a view-aware pass.
-    const output = camera?.outputRenderTarget;
+    const output = scene._getSettledCameraOutputRenderTarget ? scene._getSettledCameraOutputRenderTarget(camera) : camera?.outputRenderTarget;
     return !camera?._multiviewTexture && output?.getViewCount() === 1 && output.renderTarget ? output : null;
 }
 
@@ -300,7 +300,9 @@ export class PrePassRenderer {
             this._sweepSceneTargets();
             this._planRenderTargets();
             this._currentTarget = this.defaultRT;
-            this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
+            this._engine.currentRenderPassId = this._scene._getColorRenderPassId
+                ? this._scene._getColorRenderPassId(this._scene.activeCamera)
+                : (this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId);
         }
     }
 
@@ -675,7 +677,7 @@ export class PrePassRenderer {
             !camera.isRigCamera &&
             !camera._multiviewTexture &&
             this._scene.getFrameId() === this._lastCameraFrame &&
-            (GetCameraOutput(camera)?.uniqueId ?? -1) === this._lastCameraOutputId
+            (GetCameraOutput(this._scene, camera)?.uniqueId ?? -1) === this._lastCameraOutputId
         ) {
             // This camera overlays its image on the one the previous camera drew to the same output in this frame, whose color _beforeDraw
             // does not clear: it renders through the same target, whatever changed since (a texture first rendered between the two cameras)
@@ -1089,7 +1091,7 @@ export class PrePassRenderer {
             // the prepass: the next camera does not accumulate on them.
             this._lastCameraFrame = -1;
         } else if (camera) {
-            const output = GetCameraOutput(camera);
+            const output = GetCameraOutput(this._scene, camera);
             const frame = this._scene.getFrameId();
             const outputId = output?.uniqueId ?? -1;
             // Consecutive overlay cameras accumulate color on one destination. Rig views
@@ -1131,9 +1133,11 @@ export class PrePassRenderer {
     private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number, eyeTarget?: RenderTargetWrapper, eyeLayer?: number): boolean {
         const firstPP = this._postProcessesSourceForThisPass[0];
         const camera = this._scene.activeCamera;
-        // (an eye never writes the output of its camera, a multiview framebuffer, nor the canvas)
-        const cameraOutput = eyeTarget ? null : GetCameraOutput(camera);
         const rtt = prePassRenderTarget.renderTargetTexture;
+        if (!eyeTarget && !rtt && this._scene._isSettledCameraOutputDisposed?.(camera)) {
+            return false;
+        }
+        const cameraOutput = eyeTarget ? null : GetCameraOutput(this._scene, camera);
 
         // Build post process chain for this prepass post draw
         let postProcessChain = this._currentTarget._beforeCompositionPostProcesses;
