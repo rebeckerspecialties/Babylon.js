@@ -21,12 +21,15 @@ import {
     WebXRWebGPUGraphicsBinding,
 } from "./webXRGraphicsBinding";
 import { type AbstractEngine } from "../Engines/abstractEngine";
+import { type ObjectRenderer } from "../Rendering/objectRenderer";
 
 /**
  * Manages an XRSession to work with Babylon's engine
  * @see https://doc.babylonjs.com/features/featuresDeepDive/webXR/webXRSessionManagers
  */
 export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextureProvider {
+    /** @internal One-shot, caller-owned draw contexts for the primary projection's first left and right targets. */
+    public _takePreparedProjectionRenderer?: (eye: XREye) => ObjectRenderer | undefined;
     private _engine: Nullable<AbstractEngine>;
     private _referenceSpace: XRReferenceSpace;
     private _baseLayerWrapper: Nullable<WebXRLayerWrapper>;
