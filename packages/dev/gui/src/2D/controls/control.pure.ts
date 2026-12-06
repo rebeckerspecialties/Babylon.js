@@ -2385,9 +2385,6 @@ export class Control implements IAnimatable, IFocusableControl {
         if (!force && !this._isEnabled) {
             return;
         }
-        if (this._host?._checkingOtherPointersOnOut && this._host._hasOtherPointerOverControl(this)) {
-            return;
-        }
         this._enterCount = 0;
 
         let canNotify: boolean = true;

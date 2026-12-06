@@ -350,6 +350,8 @@ function ToGPUIntegerCoordinate(value: number): number {
  * @since 5.0.0
  */
 export class WebGPUEngine extends ThinWebGPUEngine {
+    /** @internal */
+    public _nextMeshMaterialTurn?: () => Promise<void>;
     // Default glslang options.
     private static readonly _GlslangDefaultOptions: GlslangOptions = {
         jsPath: `${Tools._DefaultCdnUrl}/glslang/glslang.js`,
@@ -3918,6 +3920,25 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             compiledEffect._refCount++;
             return compiledEffect;
         }
+        const effectOptions = attributesNamesOrOptions as IEffectCreationOptions;
+        const nextTurn = this._nextMeshMaterialTurn;
+        if (
+            nextTurn &&
+            this.asynchronousPipelineCreation &&
+            this._drawsMayWait &&
+            isOptions &&
+            effectOptions.shaderLanguage === ShaderLanguage.WGSL &&
+            (baseName === "default" || baseName === "pbr")
+        ) {
+            const initialize = effectOptions.extraInitializationsAsync ?? extraInitializationsAsync;
+            attributesNamesOrOptions = {
+                ...effectOptions,
+                extraInitializationsAsync: async () => {
+                    await nextTurn();
+                    await initialize?.();
+                },
+            };
+        }
         const effect = new Effect(
             baseName,
             attributesNamesOrOptions,
@@ -5644,7 +5665,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             format: this._depthTextureFormat!,
             dimension: depthStencilTexture && depthStencilTexture.is3D ? WebGPUConstants.TextureViewDimension.E3d : WebGPUConstants.TextureViewDimension.E2d,
             mipLevelCount: 1,
-            baseArrayLayer: depthStencilTexture ? (depthStencilTexture.isCube ? layer * 6 + faceIndex : layer) : 0,
+            baseArrayLayer:
+                !depthStencilTexture || ((texture as WebGPURenderTargetWrapper)._disableEngineYFlip && !depthStencilTexture.is2DArray)
+                    ? 0
+                    : depthStencilTexture.isCube
+                      ? layer * 6 + faceIndex
+                      : layer,
             baseMipLevel: 0,
             arrayLayerCount: 1,
             aspect: WebGPUConstants.TextureAspect.All,

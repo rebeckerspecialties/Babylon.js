@@ -50,6 +50,7 @@ type ControllerData = {
     nearInteraction: boolean;
     hoverInteraction: boolean;
     hoverPointerActive: boolean;
+    disabledFarSelection?: boolean;
     grabInteraction: boolean;
     downTriggered: boolean;
     // The press token recorded by InputManager when this controller started its current press
@@ -158,8 +159,6 @@ const LocalTempVectors = [new Vector3(), new Vector3(), new Vector3(), new Vecto
  * A module that will enable near interaction near interaction for hands and motion controllers of XR Input Sources
  */
 export class WebXRNearInteraction extends WebXRAbstractFeature {
-    private static _IdCounter = 200;
-
     private _tmpRay: Ray = new Ray(new Vector3(), new Vector3());
 
     private _attachController = (xrController: WebXRInputSource) => {
@@ -190,10 +189,9 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             grabInteraction: false,
             downTriggered: false,
             activePress: null,
-            id: WebXRNearInteraction._IdCounter++,
+            id: this._xrSessionManager._allocatePointerId(),
             pickedPointVisualCue: selectionMesh,
         };
-        this._xrSessionManager._registerSessionPointerId?.(this._controllers[xrController.uniqueId].id);
 
         this._controllers[xrController.uniqueId]._worldScaleObserver =
             this._controllers[xrController.uniqueId]._worldScaleObserver ||
@@ -484,6 +482,9 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         for (const id of keys) {
             // only do this for the selected pointer
             const controllerData = this._controllers[id];
+            if (!controllerData) {
+                continue;
+            }
             const handData = controllerData.xrController?.inputSource.hand;
             // If near interaction is not enabled/available for this controller, skip it
             if (
@@ -636,14 +637,19 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true);
+                        controllerData.disabledFarSelection = true;
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true, controllerData.xrController);
+                        if (this._controllers[id] !== controllerData) {
+                            continue;
+                        }
                     }
                 } else {
                     controllerData.meshUnderPointer = null;
                     controllerData.pickedPointVisualCue.isVisible = false;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false);
+                        controllerData.disabledFarSelection = false;
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false, controllerData.xrController);
                     }
                 }
             }
@@ -1079,6 +1085,11 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         // remove world scale observer
         if (controllerData._worldScaleObserver) {
             this._xrSessionManager.onWorldScaleFactorChangedObservable.remove(controllerData._worldScaleObserver);
+        }
+
+        if (controllerData.disabledFarSelection) {
+            controllerData.disabledFarSelection = false;
+            this._farInteractionFeature?._setPointerSelectionDisabledByPointerId(controllerData.id, false, controllerData.xrController);
         }
 
         // remove from the map

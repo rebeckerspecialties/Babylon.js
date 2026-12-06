@@ -199,7 +199,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         return found;
     }
 
-    describe.each(Languages)("%s", (_language, getShaders, getIncludes, platformName) => {
+    describe.each(Languages)("%s", (language, getShaders, getIncludes, platformName) => {
         const run = (shader: string, defines: string[]) => preprocess(getShaders()[shader], defines, getIncludes(), platformName);
         const runRaw = (shader: string, defines: string[]) => preprocessRaw(getShaders()[shader], defines, getIncludes(), platformName);
         const projection = new RegExp(`^${ProjectionTarget}=`);
@@ -226,7 +226,8 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 const geometry = outputs(run("geometryVertexShader", [...defines, ...geometryDefines]), projection);
                 const rawColor = runRaw(shader, [...defines, "MULTIVIEW"]);
 
-                const multiviewBlock = /if\s*\(\s*gl_ViewID_OVR\s*==\s*0u\s*\)\s*\{([^{}]*)\}\s*else\s*\{([^{}]*)\}/.exec(rawColor);
+                const predicate = language === "WGSL" ? /vertexInputs\.viewIndex/ : /gl_ViewID_OVR/;
+                const multiviewBlock = new RegExp(/if\s*\(\s*/.source + predicate.source + /\s*==\s*0u\s*\)\s*\{([^{}]*)\}\s*else\s*\{([^{}]*)\}/.source).exec(rawColor);
                 expect(multiviewBlock).not.toBeNull();
 
                 const prefix = toStatements(rawColor.slice(0, multiviewBlock!.index));

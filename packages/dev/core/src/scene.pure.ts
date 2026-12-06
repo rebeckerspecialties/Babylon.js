@@ -5265,7 +5265,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Switch to current LOD
-                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(this.activeCamera);
+                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(lodCamera);
                 currentLOD[0] = meshToRender;
                 currentLOD[1] = this._frameId;
                 if (meshToRender === undefined || meshToRender === null) {
@@ -7027,7 +7027,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 // (regardless of whether it is still pending or was already replayed by a bind hook, nested render,
                 // or active-mesh callback), without altering the eager-clear path.
                 if (outputChanged && !this.prePass && !this._isSettledCameraOutputDisposed(camera)) {
-                    this._bindFrameBuffer(camera, true, settledOutputRenderTarget);
+                    this._bindCameraOutputFrameBufferWithClearPolicy(camera, settledOutputRenderTarget);
                     this.updateTransformMatrix();
                 } else if (!this._isSettledCameraOutputDisposed(camera) && recordedDeferredClear) {
                     if (needRebind || (bindFrameBuffer && this._mustBindCameraFrameBufferAgain(camera))) {

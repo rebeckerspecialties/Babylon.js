@@ -273,7 +273,7 @@ export const LoadImage = (
     let usingObjectURL = false;
 
     if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
-        if (typeof Blob !== "undefined" && typeof URL !== "undefined") {
+        if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
             let source: BufferSource;
 
             if (input instanceof ArrayBuffer) {

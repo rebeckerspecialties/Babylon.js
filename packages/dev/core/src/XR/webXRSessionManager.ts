@@ -70,48 +70,6 @@ function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mandato
     return failure;
 }
 
-// Notifies every observer of an observable in order while preserving Observable.notifyObservers dispatch semantics
-// (scope, mask, unregisterOnNextCall, skipNextObservers) and continuing past a throwing observer; returns the first error thrown, if any.
-function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mandatoryObservers?: WeakSet<Observer<any>>, mask: number = -1): Nullable<{ error: unknown }> {
-    let failure: Nullable<{ error: unknown }> = null;
-    if (!observable.hasObservers()) {
-        return null;
-    }
-    const state = new EventState(mask);
-    state.lastReturnValue = eventData;
-    let skipped = false;
-    for (const observer of observable.observers.slice()) {
-        if (observer._willBeUnregistered) {
-            continue;
-        }
-        const isMandatory = !!mandatoryObservers?.has(observer);
-        if (skipped && !isMandatory) {
-            continue;
-        }
-        if (observer.mask & mask) {
-            if (observer.unregisterOnNextCall) {
-                observable.remove(observer);
-            }
-            if (isMandatory) {
-                state.skipNextObservers = false;
-            }
-            try {
-                if (observer.scope) {
-                    state.lastReturnValue = observer.callback.apply(observer.scope, [eventData, state]);
-                } else {
-                    state.lastReturnValue = observer.callback(eventData, state);
-                }
-            } catch (error) {
-                failure ||= { error };
-            }
-        }
-        if (!isMandatory && state.skipNextObservers) {
-            skipped = true;
-        }
-    }
-    return failure;
-}
-
 /**
  * Manages an XRSession to work with Babylon's engine
  * @see https://doc.babylonjs.com/features/featuresDeepDive/webXR/webXRSessionManagers

@@ -711,6 +711,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
         init.textureUsage = textureUsage ?? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
+        if (this._options.projectionLayerInit?.depthFormat === 0) {
+            delete init.depthStencilFormat;
+        }
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
         this._ownedLayers.add(layer);
