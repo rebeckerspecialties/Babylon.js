@@ -2,7 +2,8 @@ import { Constants } from "../Engines/constants";
 import { type WebGPUEngine } from "../Engines/webgpuEngine";
 import { type WebGPURenderTargetWrapper } from "../Engines/WebGPU/webgpuRenderTargetWrapper";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
-import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
+import { type RenderTargetTexture, type RenderTargetTextureOptions } from "../Materials/Textures/renderTargetTexture.pure";
+import { type ObjectRenderer } from "../Rendering/objectRenderer";
 import { Color4 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
 import { WebXRLayerRenderTargetTexture } from "./webXRLayerRenderTargetTexture";
@@ -50,6 +51,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     LayerTypeT extends WebXRSupportedLayerType = WebXRLayerType,
 > extends WebXRLayerRenderTargetTextureProvider<LayerTypeT> {
     private readonly _transparentClearColor = new Color4(0, 0, 0, 0);
+    private _lastEyeClearFrame = -1;
+    private _lastEyeClearTarget: Nullable<WebXRLayerRenderTargetTexture> = null;
+    private _lastEyeClearSlice = 0;
+    private _lastEyeClearColor: Nullable<GPUTexture> = null;
+    private _lastEyeClearDepth: Nullable<GPUTexture> = null;
 
     constructor(
         protected readonly _xrSessionManager: WebXRSessionManager,
@@ -63,11 +69,15 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     }
 
     private _wrapColorTexture(texture: GPUTexture): InternalTexture {
-        return this._webgpuEngine.wrapWebGPUTexture(texture, false);
+        const internal = this._webgpuEngine.wrapWebGPUTexture(texture, false);
+        internal.samples = texture.sampleCount;
+        internal.is2DArray = texture.depthOrArrayLayers > 1;
+        internal.depth = texture.depthOrArrayLayers;
+        return internal;
     }
 
     private _wrapDepthTexture(texture: GPUTexture, depthStencilFormat: GPUTextureFormat): InternalTexture {
-        const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture, false);
+        const internalTexture = this._wrapColorTexture(texture);
         // The engine derives the color attachment format automatically from the wrapped hardware texture,
         // but the depth attachment format is read from the Babylon InternalTexture.format, which
         // wrapWebGPUTexture does not set. Assign it here from the format the layer was created with.
@@ -82,14 +92,17 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * @param width the width of the render target
      * @param height the height of the render target
      * @param multiview whether the render target should be a multiview render target
+     * @param options optional single-view shell initialization options
      * @returns the created (but not yet registered) render target texture
      */
-    protected override _createRenderTargetTextureShell(width: number, height: number, multiview: boolean): RenderTargetTexture {
+    protected override _createRenderTargetTextureShell(width: number, height: number, multiview: boolean, options?: RenderTargetTextureOptions): RenderTargetTexture {
         if (multiview) {
             return super._createRenderTargetTextureShell(width, height, multiview);
         }
-        const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", { width, height }, this._scene);
+        const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", { width, height }, this._scene, options);
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;
+        // the XR compositor reads it, not a material
+        renderTargetTexture._usedOnlyAsCameraOutput = true;
         // The projection-layer texture is presented directly by the XR compositor (top-left origin, never
         // re-sampled by Babylon), so opt this target out of the engine's render-target Y-flip / winding
         // compensation and render it upright, matching the WebXR/WebGPU spec's plain render pass.
@@ -106,6 +119,7 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * @param depthStencilTexture the sub-image depth/stencil GPUTexture, if any
      * @param depthStencilFormat the WebGPU depth/stencil format the layer was created with, if depth is provided
      * @param multiview whether the render target should be a multiview render target
+     * @param existingObjectRenderer caller-owned per-eye context, if draws were prepared before presentation
      * @returns the created render target texture
      */
     protected _createRenderTargetTextureFromGPUTextures(
@@ -114,12 +128,14 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
         colorTexture: GPUTexture,
         depthStencilTexture: Nullable<GPUTexture>,
         depthStencilFormat: GPUTextureFormat | undefined,
-        multiview: boolean
+        multiview: boolean,
+        existingObjectRenderer?: ObjectRenderer
     ): WebXRLayerRenderTargetTexture {
         const color = this._wrapColorTexture(colorTexture);
         const depth = depthStencilTexture && depthStencilFormat ? this._wrapDepthTexture(depthStencilTexture, depthStencilFormat) : null;
         // Single-view (the only path here) always builds a WebXRLayerRenderTargetTexture via the shell override above.
-        const renderTargetTexture = this._createRenderTargetTextureInternal(width, height, color, depth, multiview) as WebXRLayerRenderTargetTexture;
+        const options = { existingObjectRenderer, colorAttachment: color, generateDepthBuffer: !depth };
+        const renderTargetTexture = this._createRenderTargetTextureInternal(width, height, color, depth, multiview, options) as WebXRLayerRenderTargetTexture;
         this._attachPerEyeClearObserver(renderTargetTexture);
         return renderTargetTexture;
     }
@@ -153,27 +169,41 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * The scene rendering each pass decides whether to clear or load depth and stencil.
      * @param renderTargetTexture the per-eye render target to clear each frame
      */
-    private _attachPerEyeClearObserver(renderTargetTexture: RenderTargetTexture): void {
+    private _attachPerEyeClearObserver(renderTargetTexture: WebXRLayerRenderTargetTexture): void {
         let lastColorClearedFrameId = -1;
-        renderTargetTexture.onClearObservable.add((engine, state) => {
+        const observer = renderTargetTexture.onClearObservable.add((engine, state) => {
             // Honor skipInitialClear so this observer preserves the default clear semantics it replaces.
             if (renderTargetTexture.skipInitialClear) {
                 return;
             }
             const scene = renderTargetTexture.getScene();
             const isImmersiveAR = this._xrSessionManager.sessionMode === "immersive-ar";
-            // When autoClear is disabled the scene does not clear render targets; match that so this observer
-            // does not force a clear the user opted out of. Immersive AR is the exception: the experience
+            // Honor the scene's independent color and depth/stencil clear flags. Immersive AR is the color exception: the experience
             // helper disables autoClear because WebGL XR is cleared by the user agent, while WebGPU is not.
-            if (scene && !scene.autoClear && !isImmersiveAR) {
-                return;
-            }
-            const clearColor = engine.frameId !== lastColorClearedFrameId;
+            let clearColor = engine.frameId !== lastColorClearedFrameId && ((scene?.autoClear ?? true) || isImmersiveAR);
             const color = isImmersiveAR && scene && !scene.autoClear ? this._transparentClearColor : (renderTargetTexture.clearColor ?? scene?.clearColor ?? null);
             const renderingScene = state.target ?? scene;
-            const clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
+            let clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
+            const wrapper = renderTargetTexture.renderTarget;
+            const colorImage = wrapper?.texture?._hardwareTexture?.underlyingResource;
+            const depthImage = wrapper?.depthStencilTexture?._hardwareTexture?.underlyingResource;
+            const slice = renderTargetTexture.layerIndex;
+            if (this._lastEyeClearFrame === engine.frameId && this._lastEyeClearTarget !== renderTargetTexture && this._lastEyeClearSlice === slice) {
+                clearColor &&= !colorImage || colorImage !== this._lastEyeClearColor;
+                clearDepthStencil &&= !depthImage || depthImage !== this._lastEyeClearDepth;
+            }
             if (clearColor || clearDepthStencil) {
-                engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
+                // the scene may issue it after the camera's render targets
+                if (renderingScene) {
+                    renderingScene._clearCameraTarget(color, clearColor, clearDepthStencil, clearDepthStencil);
+                } else {
+                    engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
+                }
+                this._lastEyeClearFrame = engine.frameId;
+                this._lastEyeClearTarget = renderTargetTexture;
+                this._lastEyeClearSlice = slice;
+                this._lastEyeClearColor = clearColor ? (colorImage ?? null) : null;
+                this._lastEyeClearDepth = clearDepthStencil ? (depthImage ?? null) : null;
             }
             if (clearColor) {
                 lastColorClearedFrameId = engine.frameId;
@@ -181,6 +211,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
             // Kept in sync so anything else reading the flag still sees this target as cleared this frame.
             renderTargetTexture._cleared = true;
         });
+        // clears the eye's target only
+        this._scene._observersDrawingIntoCameraTarget.set(observer, () => false);
     }
 
     /**

@@ -1279,6 +1279,11 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         Material.OnEventObservable.notifyObservers(this, MaterialPluginEvent.Created);
     }
 
+    /** Whether the WGSL shader declares its material uniforms in a shared buffer. */
+    protected get _useMaterialUniformBufferInWGSL(): boolean {
+        return false;
+    }
+
     /** @internal */
     public _createUniformBuffer() {
         const engine = this.getScene().getEngine();
@@ -1286,8 +1291,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._uniformBuffer?.dispose();
 
         if (engine.isWebGPU && !this._forceGLSL) {
-            // Switch main UBO to non UBO to connect to leftovers UBO in webgpu
-            this._uniformBuffer = new UniformBuffer(engine, undefined, undefined, this.name, true);
+            // Shaders without explicitly owned uniforms still forward their values to the effect's leftover buffer.
+            this._uniformBuffer = new UniformBuffer(engine, undefined, undefined, this.name, !this._useMaterialUniformBufferInWGSL);
             this._shaderLanguage = ShaderLanguage.WGSL;
         } else {
             this._uniformBuffer = new UniformBuffer(this._scene.getEngine(), undefined, undefined, this.name);
@@ -1313,6 +1318,20 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      */
     public getClassName(): string {
         return "Material";
+    }
+
+    /**
+     * @internal
+     * Indicates whether the material's color vertex shader associates its clip-space projection as
+     * `(viewProjection * finalWorld) * position` instead of `viewProjection * (finalWorld * position)`,
+     * so `GeometryBufferRenderer` selects the matching projection order.
+     * @param _subMesh optional submesh whose active color effect is being matched
+     * @param _renderPassId optional render pass id of the camera's color pass
+     * @param _useInstances optional flag indicating whether instancing is active for the draw
+     * @returns true when the material's color shader projects via `(viewProjection * finalWorld) * position`
+     */
+    public _usesWorldViewProjectionForGeometryPass(_subMesh?: SubMesh, _renderPassId?: number, _useInstances?: boolean): boolean {
+        return false;
     }
 
     /** @internal */
@@ -1736,6 +1755,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public bindEyePosition(effect: Effect, variableName?: string): void {
         if (!this._useUBO) {
             this._scene.bindEyePosition(effect, variableName);
+            this._scene._bindViewportInfo(effect);
         } else {
             this._needToBindSceneUbo = true;
         }
@@ -1829,6 +1849,30 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._eventInfo.activeTextures = [];
         this._callbackPluginEventGeneric(MaterialPluginEvent.GetActiveTextures, this._eventInfo);
         return this._eventInfo.activeTextures;
+    }
+
+    /**
+     * @internal
+     * Whether the shaders of this material sample, for each eye, the eye layers of a 2D texture they sample in projection mode (a mirror
+     * reflection, a refraction) when the camera renders both eyes at once (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public _samplesEyeLayers(): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether every use of a texture by this material, in its current configuration, samples the eye layers of the texture when the camera
+     * renders both eyes at once (see RenderTargetTexture.renderEyeLayersInMultiview): a texture rendering its eye layers instead of itself
+     * keeps the image it rendered last, which any other use (another slot, another coordinates mode, another shader language) would sample.
+     * A material that does not use the texture does not sample it. The environment texture of the scene is the texture a material without
+     * one of its own samples (the radiance of PBR, OpenPBR and node materials): a material class that does not tell otherwise may sample it.
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        return !this.hasTexture(texture) && texture !== this._scene.environmentTexture;
     }
 
     /**

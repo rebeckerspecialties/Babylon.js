@@ -381,6 +381,13 @@ export class NullEngine extends Engine {
      */
     public override setViewport(viewport: IViewportLike, requiredWidth?: number, requiredHeight?: number): void {
         this._cachedViewport = viewport;
+        // the viewport in pixels, as a graphics API would set it
+        const width = requiredWidth || this.getRenderWidth();
+        const height = requiredHeight || this.getRenderHeight();
+        this._viewportCached.x = (viewport.x || 0) * width;
+        this._viewportCached.y = (viewport.y || 0) * height;
+        this._viewportCached.z = viewport.width * width;
+        this._viewportCached.w = viewport.height * height;
     }
 
     /**
@@ -985,6 +992,15 @@ export class NullEngine extends Engine {
     }
 
     /**
+     * Copies a layer of texture arrays for headless render-state tests: nothing to copy.
+     * @param _layers defines the render target wrappers of the texture arrays
+     * @param _layer defines the layer to copy
+     * @param _targets defines the 2D textures receiving the layer of each texture array
+     * @internal
+     */
+    public override _copyMultiviewLayer(_layers: RenderTargetWrapper[], _layer: number, _targets: InternalTexture[]): void {}
+
+    /**
      * Binds a multiview framebuffer for headless render-state tests.
      * @param multiviewTexture render target wrapper to bind
      */
@@ -1187,7 +1203,36 @@ export class NullEngine extends Engine {
         this._bindUnboundFramebuffer(this._getFramebuffer(rtWrapper));
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
+        } else {
+            this._viewportCached.x = 0;
+            this._viewportCached.y = 0;
+            this._viewportCached.z = requiredWidth || rtWrapper.width;
+            this._viewportCached.w = requiredHeight || rtWrapper.height;
         }
+        // the layer as WebGPU binds it
+        this._notifyFramebufferBound(rtWrapper, rtWrapper?.isCube ? layer * 6 + faceIndex : layer, lodLevel);
+    }
+
+    /**
+     * Enable scissor test on a specific rectangle (ie. render will only be executed on a specific portion of the screen)
+     * @param x defines the x-coordinate of the bottom left corner of the scissor rectangle
+     * @param y defines the y-coordinate of the bottom left corner of the scissor rectangle
+     * @param width defines the width of the scissor rectangle
+     * @param height defines the height of the scissor rectangle
+     */
+    public override enableScissor(x: number, y: number, width: number, height: number): void {
+        this._currentScissorEnabled = true;
+        this._currentScissorX = x;
+        this._currentScissorY = y;
+        this._currentScissorWidth = width;
+        this._currentScissorHeight = height;
+    }
+
+    /**
+     * Disable previously set scissor test rectangle
+     */
+    public override disableScissor(): void {
+        this._currentScissorEnabled = false;
     }
 
     /**

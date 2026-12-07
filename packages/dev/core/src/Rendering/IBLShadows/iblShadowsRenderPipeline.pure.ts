@@ -1141,6 +1141,9 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
 
         plugin.isEnabled = this._enabled;
         plugin.isColored = this._coloredShadows;
+        // the shadows of the camera being rendered cover the whole shadows texture, while the camera may render in a viewport (an eye of a
+        // stereo or XR camera rendering side by side with the other eye)
+        plugin._shadowsFillTexture = true;
 
         this._materialsWithRenderPlugin.push(material);
     }
@@ -1166,9 +1169,13 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
 
     private _listenForCameraChanges() {
         // We want to listen for camera changes and change settings while the camera is moving.
-        this.scene.activeCamera?.onViewMatrixChangedObservable.add(() => {
+        const observer = this.scene.activeCamera?.onViewMatrixChangedObservable.add(() => {
             this._accumulationPass.isMoving = true;
         });
+        if (observer) {
+            // does not draw into the camera's target
+            this.scene._observersDrawingIntoCameraTarget.set(observer, () => false);
+        }
     }
 
     /**

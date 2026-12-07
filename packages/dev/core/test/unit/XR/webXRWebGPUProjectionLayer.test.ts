@@ -11,6 +11,7 @@ import { Color4 } from "core/Maths/math.color";
 import { Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
+import { ObjectRenderer } from "core/Rendering/objectRenderer";
 import { CreateDefaultXRGPUProjectionLayerInit, WebXRWebGPUProjectionLayerWrapper } from "core/XR/features/Layers/WebXRWebGPUProjectionLayer";
 import { WebXRLayerRenderTargetTexture } from "core/XR/webXRLayerRenderTargetTexture";
 import { type WebXRSessionManager } from "core/XR/webXRSessionManager";
@@ -134,6 +135,36 @@ describe("WebXRWebGPUProjectionLayer", () => {
 
             const depthTexture = wrappedTextures.find((texture) => texture.format === Constants.TEXTUREFORMAT_DEPTH24_STENCIL8);
             expect(depthTexture).toBeDefined();
+        });
+
+        it.each([true, false])("uses a prepared eye context only for the primary projection's first target (primary=%s)", (primary) => {
+            let image = createSubImage(512, 512);
+            const binding: any = { getViewSubImage: () => image };
+            const wrapper = new WebXRWebGPUProjectionLayerWrapper({} as XRProjectionLayer, false, binding, "depth24plus-stencil8");
+            const left = new ObjectRenderer("prepared-left", scene);
+            const right = new ObjectRenderer("prepared-right", scene);
+            const take = vi.fn((eye: XREye) => (eye === "left" ? left : right));
+            const provider = wrapper.createRenderTargetTextureProvider({
+                scene,
+                _getBaseLayerWrapper: () => (primary ? wrapper : null),
+                _takePreparedProjectionRenderer: take,
+            } as unknown as WebXRSessionManager);
+            const view = (eye: XREye) => provider.getRenderTargetTextureForView({ eye } as XRView)!;
+            try {
+                const r = view("right"),
+                    l = view("left");
+                expect(view("right")).toBe(r);
+                expect(r.renderPassId === right.renderPassId).toBe(primary);
+                expect(l.renderPassId === left.renderPassId).toBe(primary);
+                expect(l.renderPassId).not.toBe(r.renderPassId);
+                image = createSubImage(256, 256);
+                expect(view("left").renderPassId).not.toBe(l.renderPassId);
+                expect(take.mock.calls).toEqual(primary ? [["right"], ["left"]] : []);
+            } finally {
+                provider.dispose();
+                left.dispose();
+                right.dispose();
+            }
         });
 
         it("marks the per-eye render target to skip the engine's render-target Y-flip", () => {
@@ -265,15 +296,20 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(clearSpy).not.toHaveBeenCalled();
         });
 
-        it("the per-eye clear observer does not clear when scene.autoClear is disabled", () => {
+        it.each([true, false])("skips the per-eye color clear with autoClear disabled and depth/stencil clear set to %s", (clearDepthStencil) => {
             const provider = createProvider(createSubImage(512, 512));
             const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
             scene.autoClear = false;
+            scene.autoClearDepthAndStencil = clearDepthStencil;
 
             const clearSpy = vi.spyOn(engine, "clear");
             rtt!.onClearObservable.notifyObservers(engine);
 
-            expect(clearSpy).not.toHaveBeenCalled();
+            if (clearDepthStencil) {
+                expect(clearSpy).toHaveBeenCalledExactlyOnceWith(scene.clearColor, false, true, true);
+            } else {
+                expect(clearSpy).not.toHaveBeenCalled();
+            }
         });
 
         it("clears immersive AR projection textures to transparent when scene.autoClear is disabled", () => {

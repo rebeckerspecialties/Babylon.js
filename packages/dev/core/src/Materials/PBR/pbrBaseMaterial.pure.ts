@@ -56,6 +56,7 @@ import {
     PrepareAttributesForMorphTargets,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForReflectionEyeLayers,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -73,6 +74,7 @@ import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrende
 import { UVDefinesMixin } from "../uv.defines";
 import { PrepassDefinesMixin } from "../prepass.defines";
 import { ImageProcessingMixin } from "../imageProcessing";
+import { ShaderLanguage } from "../shaderLanguage";
 
 class PBRMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {}
 
@@ -220,6 +222,8 @@ export class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialD
     public MORPHTARGETS_TEXTURE = false;
 
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
     public ORDER_INDEPENDENT_TRANSPARENCY = false;
     public ORDER_INDEPENDENT_TRANSPARENCY_16BITS = false;
 
@@ -905,6 +909,10 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
     protected _cacheHasRenderTargetTextures = false;
 
+    protected override get _useMaterialUniformBufferInWGSL(): boolean {
+        return !this.customShaderNameResolve;
+    }
+
     /**
      * Instantiates a new PBRMaterial instance.
      *
@@ -959,6 +967,37 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      */
     public override get isPrePassCapable(): boolean {
         return !this.disableDepthWrite;
+    }
+
+    /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode, with the LOD of the reflection texture (see _samplesEyeLayers): any
+     * other slot, mode or plugin (the refraction of the sub-surface included) samples the texture itself. The reflection and the refraction
+     * of the sub-surface sample the environment texture of the scene when they have no texture of their own.
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        const subSurface = this.subSurface;
+        if (subSurface?.isRefractionEnabled && !subSurface.refractionTexture && texture === this.getScene().environmentTexture) {
+            return false;
+        }
+        if (this._getReflectionTexture() !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || !this.getScene().getEngine().getCaps().textureLOD || texture.isCube || texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE) {
+            return false;
+        }
+        return !this._hasTextureInOtherSlots(texture);
     }
 
     /**
@@ -1085,9 +1124,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      * @returns - boolean indicating that the submesh is ready or not.
      */
     public override isReadyForSubMesh(mesh: AbstractMesh, subMesh: SubMesh, useInstances?: boolean): boolean {
-        if (!this._uniformBufferLayoutBuilt) {
-            this.buildUniformLayout();
-        }
+        this._ensureUniformBufferLayout();
 
         const drawWrapper = subMesh._drawWrapper;
 
@@ -1448,6 +1485,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             "view",
             "viewProjection",
             "vEyePosition",
+            "viewportInfo",
             "vLightsType",
             "vAmbientColor",
             "vAlbedoColor",
@@ -1581,7 +1619,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             shaderName = this.customShaderNameResolve(shaderName, uniforms, uniformBuffers, samplers, defines, attribs, csnrOptions);
         }
 
-        const join = defines.toString();
+        const join = defines.toString() + (this._uniformBuffer.useUbo ? "" : "\n#define DISABLE_MATERIAL_UNIFORM_BUFFER\n");
         const effect = engine.createEffect(
             shaderName,
             <IEffectCreationOptions>{
@@ -1881,6 +1919,9 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
+        // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
+        PrepareDefinesForReflectionEyeLayers(this._getReflectionTexture(), defines, this._samplesEyeLayers() && defines.LODBASEDMICROSFURACE);
+
         // External config
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
@@ -1906,9 +1947,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             ...options,
         };
 
-        if (!this._uniformBufferLayoutBuilt) {
-            this.buildUniformLayout();
-        }
+        this._ensureUniformBufferLayout();
 
         this._callbackPluginEventGeneric(MaterialPluginEvent.GetDefineNames, this._eventInfo);
         const checkReady = () => {
@@ -1933,10 +1972,24 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         checkReady();
     }
 
+    private _ensureUniformBufferLayout(): void {
+        if (this.getScene().getEngine().isWebGPU && !this._forceGLSL && this._uniformBuffer.useUbo !== this._useMaterialUniformBufferInWGSL) {
+            this._createUniformBuffer();
+            this.markAsDirty(Material.AllDirtyFlag);
+        }
+        if (!this._uniformBufferLayoutBuilt) {
+            this.buildUniformLayout();
+        }
+    }
+
     /**
      * Initializes the uniform buffer layout for the shader.
      */
     public override buildUniformLayout(): void {
+        // A custom shader may still declare loose material uniforms. Preserve its existing update path.
+        if (this.getScene().getEngine().isWebGPU && !this._forceGLSL && this._uniformBuffer.useUbo !== this._useMaterialUniformBufferInWGSL) {
+            this._createUniformBuffer();
+        }
         // Order is important !
         const ubo = this._uniformBuffer;
         ubo.addUniform("vAlbedoInfos", 2);
@@ -2223,7 +2276,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                     ubo.setTexture("opacitySampler", this._opacityTexture);
                 }
 
-                BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering);
+                BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering, effect);
 
                 if (defines.ENVIRONMENTBRDF) {
                     ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
@@ -2309,7 +2362,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
 
             // image processing
-            this._imageProcessingConfiguration.bind(this._activeEffect);
+            this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
 
             // Log. depth
             BindLogDepth(defines, this._activeEffect, scene);
@@ -2477,6 +2530,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      * @returns - Boolean specifying if a texture is used in the material.
      */
     public override hasTexture(texture: BaseTexture): boolean {
+        return this._reflectionTexture === texture || this._hasTextureInOtherSlots(texture);
+    }
+
+    // whether the material uses a texture elsewhere than as its reflection (its plugins included)
+    private _hasTextureInOtherSlots(texture: BaseTexture): boolean {
         if (super.hasTexture(texture)) {
             return true;
         }
@@ -2502,10 +2560,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         if (this._opacityTexture === texture) {
-            return true;
-        }
-
-        if (this._reflectionTexture === texture) {
             return true;
         }
 
