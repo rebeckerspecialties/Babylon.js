@@ -296,15 +296,20 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(clearSpy).not.toHaveBeenCalled();
         });
 
-        it("the per-eye clear observer does not clear when scene.autoClear is disabled", () => {
+        it.each([true, false])("skips the per-eye color clear with autoClear disabled and depth/stencil clear set to %s", (clearDepthStencil) => {
             const provider = createProvider(createSubImage(512, 512));
             const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
             scene.autoClear = false;
+            scene.autoClearDepthAndStencil = clearDepthStencil;
 
             const clearSpy = vi.spyOn(engine, "clear");
             rtt!.onClearObservable.notifyObservers(engine);
 
-            expect(clearSpy).not.toHaveBeenCalled();
+            if (clearDepthStencil) {
+                expect(clearSpy).toHaveBeenCalledExactlyOnceWith(scene.clearColor, false, true, true);
+            } else {
+                expect(clearSpy).not.toHaveBeenCalled();
+            }
         });
 
         it("clears immersive AR projection textures to transparent when scene.autoClear is disabled", () => {

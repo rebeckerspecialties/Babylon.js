@@ -178,8 +178,7 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
             }
             const scene = renderTargetTexture.getScene();
             const isImmersiveAR = this._xrSessionManager.sessionMode === "immersive-ar";
-            // When autoClear is disabled the scene does not clear render targets; match that so this observer
-            // does not force a clear the user opted out of. Immersive AR is the exception: the experience
+            // Honor the scene's independent color and depth/stencil clear flags. Immersive AR is the color exception: the experience
             // helper disables autoClear because WebGL XR is cleared by the user agent, while WebGPU is not.
             let clearColor = engine.frameId !== lastColorClearedFrameId && ((scene?.autoClear ?? true) || isImmersiveAR);
             const color = isImmersiveAR && scene && !scene.autoClear ? this._transparentClearColor : (renderTargetTexture.clearColor ?? scene?.clearColor ?? null);
