@@ -1,8 +1,10 @@
 name: Windows compatibility (fork CI)
 
 # Fork-only approximation of the "Node and Windows dependency compatibility"
-# job in .azure-pipelines/ci-monorepo.yml (WindowsNode24). Runs only on ci/**
-# branches or on manual dispatch.
+# job in .azure-pipelines/ci-monorepo.yml (WindowsNode24), plus targeted
+# headless WebGL2 Playwright checks (e.g., prePassCameraOutput) that run
+# against the freshly built UMD bundle. Runs only on ci/** branches or on
+# manual dispatch.
 
 on:
   workflow_dispatch:
@@ -72,7 +74,7 @@ jobs:
           if-no-files-found: warn
 
   builds:
-    name: Compatibility builds (Windows, Node 24)
+    name: Compatibility builds & WebGL2 Playwright (Windows, Node 24)
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -110,3 +112,43 @@ jobs:
       - name: Build viewer analysis bundle
         shell: cmd
         run: npm run bundle:analyze -w @tools/viewer
+
+      - name: Install Playwright Chromium
+        shell: cmd
+        run: npx playwright install chromium
+
+      - name: Run targeted Playwright WebGL2 visualization tests
+        shell: pwsh
+        env:
+          CI: "true"
+          BROWSER: "Chrome"
+          CDN_BASE_URL: "http://127.0.0.1:1337"
+          CUSTOM_FLAGS: "--use-angle=swiftshader --enable-unsafe-swiftshader"
+        run: |
+          $serverScript = @'
+          const http = require("http");
+          const fs = require("fs");
+          const path = require("path");
+          const html = fs.readFileSync("packages/tools/babylonServer/public/empty.html", "utf8")
+            .replace(/<script src="https:\/\/cdn\.jsdelivr\.net[^>]+><\/script>/, "");
+          const umdPath = fs.existsSync("packages/public/umd/babylonjs/babylon.js")
+            ? "packages/public/umd/babylonjs/babylon.js"
+            : "packages/public/umd/babylonjs/babylon.max.js";
+          const babylonJs = fs.readFileSync(umdPath);
+          const server = http.createServer((req, res) => {
+            if (req.url === "/empty.html") { res.writeHead(200, { "Content-Type": "text/html" }); res.end(html); return; }
+            if (req.url === "/babylon.js") { res.writeHead(200, { "Content-Type": "application/javascript" }); res.end(babylonJs); return; }
+            res.writeHead(200, { "Content-Type": "application/javascript" }); res.end("// stub");
+          });
+          server.listen(1337, "127.0.0.1", () => console.log("READY"));
+          '@
+          $serverProc = Start-Process -FilePath "node" -ArgumentList @("-e", $serverScript) -PassThru -NoNewWindow
+          Start-Sleep -Seconds 2
+          try {
+            if (Test-Path "packages/tools/tests/test/playwright/prePassCameraOutput.webgl2.test.ts") {
+              npx playwright test -c ./playwright.config.ts --project=webgl2 packages/tools/tests/test/playwright/prePassCameraOutput.webgl2.test.ts
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
+          }
