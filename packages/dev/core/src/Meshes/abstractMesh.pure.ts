@@ -348,6 +348,17 @@ class _InternalAbstractMeshDataInfo {
      * Used in frame graph mode only, to know which meshes to update when in frozen mode
      */
     public _wasActiveLastFrame = false;
+    /**
+     * Asynchronous pipeline creation: the last frame in which a draw of the mesh waited for its render pipeline, and the last frame in
+     * which one was done (shared by the draw contexts of all the passes of the mesh)
+     */
+    public _pipelinePendingFrameId = -2;
+    public _pipelineDrawnFrameId = -1;
+    /**
+     * Asynchronous pipeline creation: the mesh whose draws the draws of this mesh wait with (a compositor drawn for another mesh), or
+     * null for its own
+     */
+    public _pipelineWaitOwner: Nullable<_InternalAbstractMeshDataInfo> = null;
 }
 
 /**
@@ -1165,6 +1176,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @internal Internal use only.
      */
     public _uniformBuffer: UniformBuffer;
+    private _canCreateUniformBuffer = false;
 
     // Constructor
 
@@ -1185,6 +1197,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         // Mesh Uniform Buffer.
         this._uniformBuffer = new UniformBuffer(this.getScene().getEngine(), undefined, undefined, name, !this.getScene().getEngine().isWebGPU);
         this._buildUniformLayout();
+        this._canCreateUniformBuffer = true;
 
         switch (scene.performancePriority) {
             case ScenePerformancePriority.Aggressive:
@@ -1200,7 +1213,6 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     protected _buildUniformLayout(): void {
         this._uniformBuffer.addUniform("world", 16);
         this._uniformBuffer.addUniform("visibility", 1);
-        this._uniformBuffer.create();
     }
 
     /**
@@ -1209,6 +1221,9 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public transferToEffect(world: Matrix): void {
         const ubo = this._uniformBuffer;
+        if (!this._canCreateUniformBuffer && ubo.useUbo) {
+            return;
+        }
 
         ubo.updateMatrix("world", world);
         ubo.updateFloat("visibility", this._internalAbstractMeshDataInfo._visibility);
@@ -1216,11 +1231,22 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         ubo.update();
     }
 
+    /** @internal */
+    public _transferToEffectIfAllocated(world: Matrix): void {
+        if (this.transferToEffect === AbstractMesh.prototype.transferToEffect && this._uniformBuffer.useUbo && !this._uniformBuffer.getBuffer()) {
+            return;
+        }
+        this.transferToEffect(world);
+    }
+
     /**
      * Gets the mesh uniform buffer.
      * @returns the uniform buffer of the mesh.
      */
     public getMeshUniformBuffer(): UniformBuffer {
+        if (this._canCreateUniformBuffer) {
+            this._uniformBuffer.create();
+        }
         return this._uniformBuffer;
     }
 
@@ -2566,6 +2592,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             this.disableFacetData();
         }
 
+        this._canCreateUniformBuffer = false;
         this._uniformBuffer.dispose();
 
         this.onAfterWorldMatrixUpdateObservable.clear();

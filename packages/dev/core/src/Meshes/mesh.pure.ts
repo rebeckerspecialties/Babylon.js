@@ -1686,7 +1686,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             instanceDataStorage.visibleInstances[renderId] = new Array<InstancedMesh>();
         }
 
-        instanceDataStorage.visibleInstances[renderId].push(instance);
+        const list = instanceDataStorage.visibleInstances[renderId];
+        if (this._scene._frameGraphFreezeRenderId !== renderId || list.indexOf(instance) === -1) {
+            list.push(instance);
+        }
         return this;
     }
 
@@ -2143,12 +2146,20 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             return this;
         }
 
-        if (this._internalMeshDataInfo._onBeforeDrawObservable) {
-            this._internalMeshDataInfo._onBeforeDrawObservable.notifyObservers(this);
-        }
-
         const scene = this.getScene();
         const engine = scene.getEngine();
+
+        if (this._internalMeshDataInfo._onBeforeDrawObservable) {
+            // what the observers draw is not the mesh's: it never waits for its pipeline (see _processRendering)
+            const pipelineWaitOwner = engine._pipelineWaitOwner;
+            engine._pipelineWaitOwner = null;
+            try {
+                this._internalMeshDataInfo._onBeforeDrawObservable.notifyObservers(this);
+            } finally {
+                engine._pipelineWaitOwner = pipelineWaitOwner;
+            }
+        }
+
         const currentMaterialContext = engine._currentMaterialContext;
         const useVertexPulling = currentMaterialContext && currentMaterialContext.useVertexPulling;
 
@@ -2394,6 +2405,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 vertexAndArrayObjectBuffers["previousWorld3"] = instancesPreviousBuffer.createVertexBuffer("previousWorld3", 12, 4);
             }
             this._invalidateInstanceVertexArrayObject();
+            this._invalidateVertexBufferBindings();
         } else {
             if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates) {
                 instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
@@ -2518,51 +2530,61 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const indirect = subMesh._indirectDrawBuffers?.get(engine.currentRenderPassId);
         engine._currentDrawContext?._setExternalIndirectDraw?.(indirect?.buffer ?? null, indirect?.byteOffset ?? 0);
 
-        if (hardwareInstancedRendering && subMesh.getRenderingMesh().hasThinInstances) {
-            this._renderWithThinInstances(subMesh, fillMode, effect, engine);
-            return this;
-        }
-
-        if (hardwareInstancedRendering) {
-            this._renderWithInstances(subMesh, fillMode, batch, effect, engine);
-        } else {
-            if (engine._currentDrawContext) {
-                engine._currentDrawContext.useInstancing = false;
+        // the draws below are the mesh's, in whatever draw context its material gives them (its own, or one shared by the meshes of the
+        // material): in all its passes they wait together for their render pipelines (WebGPU asynchronous pipeline creation). A draw done
+        // anywhere else never waits
+        const pipelineWaitOwner = engine._pipelineWaitOwner;
+        const meshDataInfo = subMesh.getMesh()._internalAbstractMeshDataInfo;
+        engine._pipelineWaitOwner = meshDataInfo._pipelineWaitOwner ?? meshDataInfo;
+        try {
+            if (hardwareInstancedRendering && subMesh.getRenderingMesh().hasThinInstances) {
+                this._renderWithThinInstances(subMesh, fillMode, effect, engine);
+                return this;
             }
 
-            let instanceCount = 0;
-            if (batch.renderSelf[subMesh._id]) {
-                // Draw
-                if (onBeforeDraw) {
-                    onBeforeDraw(false, renderingMesh.getWorldMatrix(), effectiveMaterial);
+            if (hardwareInstancedRendering) {
+                this._renderWithInstances(subMesh, fillMode, batch, effect, engine);
+            } else {
+                if (engine._currentDrawContext) {
+                    engine._currentDrawContext.useInstancing = false;
                 }
-                instanceCount++;
 
-                this._draw(subMesh, fillMode, this._instanceDataStorage.overridenInstanceCount);
-            }
+                let instanceCount = 0;
+                if (batch.renderSelf[subMesh._id]) {
+                    // Draw
+                    if (onBeforeDraw) {
+                        onBeforeDraw(false, renderingMesh.getWorldMatrix(), effectiveMaterial);
+                    }
+                    instanceCount++;
 
-            const visibleInstancesForSubMesh = batch.visibleInstances[subMesh._id];
+                    this._draw(subMesh, fillMode, this._instanceDataStorage.overridenInstanceCount);
+                }
 
-            if (visibleInstancesForSubMesh) {
-                const visibleInstanceCount = visibleInstancesForSubMesh.length;
-                instanceCount += visibleInstanceCount;
+                const visibleInstancesForSubMesh = batch.visibleInstances[subMesh._id];
+
+                if (visibleInstancesForSubMesh) {
+                    const visibleInstanceCount = visibleInstancesForSubMesh.length;
+                    instanceCount += visibleInstanceCount;
+
+                    // Stats
+                    for (let instanceIndex = 0; instanceIndex < visibleInstanceCount; instanceIndex++) {
+                        const instance = visibleInstancesForSubMesh[instanceIndex];
+
+                        // World
+                        const world = instance.getWorldMatrix();
+                        if (onBeforeDraw) {
+                            onBeforeDraw(true, world, effectiveMaterial);
+                        }
+                        // Draw
+                        this._draw(subMesh, fillMode);
+                    }
+                }
 
                 // Stats
-                for (let instanceIndex = 0; instanceIndex < visibleInstanceCount; instanceIndex++) {
-                    const instance = visibleInstancesForSubMesh[instanceIndex];
-
-                    // World
-                    const world = instance.getWorldMatrix();
-                    if (onBeforeDraw) {
-                        onBeforeDraw(true, world, effectiveMaterial);
-                    }
-                    // Draw
-                    this._draw(subMesh, fillMode);
-                }
+                scene._activeIndices.addCount(subMesh.indexCount * instanceCount, false);
             }
-
-            // Stats
-            scene._activeIndices.addCount(subMesh.indexCount * instanceCount, false);
+        } finally {
+            engine._pipelineWaitOwner = pipelineWaitOwner;
         }
         return this;
     }
@@ -2804,8 +2826,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * @param effectiveMesh the mesh providing the world matrix and the lights
      * @param withLights whether the draw binds the lights (not in the shadow maps)
      * @param domain what else writes its per-draw values (the shadow generator), or null
-     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 3 (the culling of
-     * forceBackFacesOnly, the texture of the alpha test of useOpacityTextureForTransparentShadow), compared too
+     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 7
      * @returns true if the draw can be encoded again
      * @internal
      */
@@ -2923,11 +2944,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * rendering of its render pass, the culling it reverses and the per-mesh values it writes, the object ID and the mesh-blending tag
      * (GeometryRendererTask.reverseCulling only updates the configuration a full bind reads, and mesh.meshBlendingTag or a provider
      * invalidates nothing)
-     * @param domainState what the domain sets, from 0 to 3
+     * @param domainState what the domain sets, from 0 to 7
      * @returns the state, packed in a number
      */
     private _getConfiguredState(domainState: number): number {
-        return domainState + 4 * MaterialHelperGeometryRendering._GetRecordedDrawState(this.getScene().getEngine().currentRenderPassId, this);
+        return domainState + 8 * MaterialHelperGeometryRendering._GetRecordedDrawState(this.getScene().getEngine().currentRenderPassId, this);
     }
 
     // the index buffer a draw of the mesh uses (see _draw): none for an unindexed mesh (isUnIndexed only dirties the defines of its sub
@@ -2975,8 +2996,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * @param effectiveMesh the mesh providing the world matrix and the lights
      * @param withLights whether the draw binds the lights (not in the shadow maps)
      * @param domain what else writes its per-draw values (the shadow generator), or null
-     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 3 (the culling of
-     * forceBackFacesOnly, the texture of the alpha test of useOpacityTextureForTransparentShadow)
+     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 7
      * @internal
      */
     public _keepRecordedDraw(
@@ -3116,8 +3136,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
         if (recordsDraw) {
             const recordedDrawWrapper = this._getUnchangedRecordedDraw(subMesh);
+            // the owner its full draw would have (see _processRendering): a recorded draw waits with the other passes of its mesh too
+            const meshDataInfo = subMesh.getMesh()._internalAbstractMeshDataInfo;
+            const pipelineWaitOwner = meshDataInfo._pipelineWaitOwner ?? meshDataInfo;
             // as _processRendering: a mesh still rendered for its instances or its batch but not drawn itself draws nothing
-            if (recordedDrawWrapper && batch.renderSelf[subMesh._id] && engine._canEncodeRecordedDraw(recordedDrawWrapper)) {
+            if (recordedDrawWrapper && batch.renderSelf[subMesh._id] && engine._canEncodeRecordedDraw(recordedDrawWrapper, pipelineWaitOwner)) {
                 if (enableAlphaMode) {
                     this._setAlphaModes(engine, subMesh.getMaterial()!);
                 }
@@ -3128,7 +3151,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 // the states its material sets before it binds, as in its full draw: the stencil an earlier draw set would stay in the
                 // engine, whose reference the render pass reads at the draw
                 subMesh.getMaterial()!._setStates(recordedDrawWrapper._recordedReverse);
-                engine._replayRecordedDraw(recordedDrawWrapper);
+                engine._replayRecordedDraw(recordedDrawWrapper, pipelineWaitOwner);
                 this._uniformBuffer._markBufferUsed();
                 for (const step of scene._afterRenderingMeshStage) {
                     step.action(this, subMesh, batch, recordedEffect);
@@ -3651,6 +3674,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Restore submeshes
         this.releaseSubMeshes();
         this.subMeshes = submeshes;
+        this._invalidateVertexBufferBindings();
         return this;
     }
 
@@ -3807,6 +3831,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     /** @internal */
     public _invalidateInstanceVertexArrayObject() {
         // Do nothing
+    }
+
+    /** Invalidates bindings cached by WebGPU draws without resetting their draw contexts. @internal */
+    public _invalidateVertexBufferBindings(): void {
+        if (this.getEngine().isWebGPU && this.subMeshes) {
+            for (const subMesh of this.subMeshes) {
+                subMesh._invalidateVertexBuffers();
+            }
+        }
     }
 
     /**
