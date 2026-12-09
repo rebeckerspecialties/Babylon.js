@@ -125,10 +125,14 @@ jobs:
           CDN_BASE_URL: "http://127.0.0.1:1337"
           CUSTOM_FLAGS: "--use-angle=swiftshader --enable-unsafe-swiftshader"
         run: |
-          $serverScript = @'
+          if (-not (Test-Path "packages/tools/tests/test/playwright/prePassCameraOutput.webgl2.test.ts")) {
+            Write-Host "No prePassCameraOutput.webgl2.test.ts on this branch; skipping."
+            exit 0
+          }
+          $serverFile = Join-Path $env:TEMP "bjs-cdn-server.cjs"
+          @'
           const http = require("http");
           const fs = require("fs");
-          const path = require("path");
           const html = fs.readFileSync("packages/tools/babylonServer/public/empty.html", "utf8")
             .replace(/<script src="https:\/\/cdn\.jsdelivr\.net[^>]+><\/script>/, "");
           const umdPath = fs.existsSync("packages/public/umd/babylonjs/babylon.js")
@@ -141,14 +145,21 @@ jobs:
             res.writeHead(200, { "Content-Type": "application/javascript" }); res.end("// stub");
           });
           server.listen(1337, "127.0.0.1", () => console.log("READY"));
-          '@
-          $serverProc = Start-Process -FilePath "node" -ArgumentList @("-e", $serverScript) -PassThru -NoNewWindow
-          Start-Sleep -Seconds 2
+          '@ | Set-Content -Path $serverFile -Encoding UTF8
+          $serverProc = Start-Process -FilePath "node" -ArgumentList @($serverFile) -PassThru -NoNewWindow
           try {
-            if (Test-Path "packages/tools/tests/test/playwright/prePassCameraOutput.webgl2.test.ts") {
-              npx playwright test -c ./playwright.config.ts --project=webgl2 packages/tools/tests/test/playwright/prePassCameraOutput.webgl2.test.ts
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:1337/empty.html" -UseBasicParsing -TimeoutSec 2
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Milliseconds 500
             }
+            if (-not $ready) { throw "Local CDN server failed to start on 127.0.0.1:1337" }
+            npx playwright test -c ./playwright.config.ts --project=webgl2 packages/tools/tests/test/playwright/prePassCameraOutput.webgl2.test.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path $serverFile -Force -ErrorAction SilentlyContinue
           }
