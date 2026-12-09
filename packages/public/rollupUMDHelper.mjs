@@ -23,6 +23,7 @@ import { transform as esbuildTransform } from "esbuild";
 import { downlevelJavaScriptToEs5 } from "../../scripts/downlevelJavaScriptToEs5.mjs";
 import { createTypeScriptEmitPlugins } from "./rollupTypeScript.mjs";
 import { accessorInlineTransformersFromEnv, getAccessorInlineOptionsFromEnv } from "./accessorInlineTransformer.mjs";
+import { legacyStaticMethodsPlugin } from "./umdLegacyStaticMethods.mjs";
 
 // Repo root — used as the filterRoot for @rollup/plugin-typescript so that
 // `**/*.ts` patterns are matched against repo-relative paths (which never start
@@ -736,6 +737,9 @@ function shouldSuppressRollupWarning(warning) {
  *   When true, uses esbuild for TypeScript transpilation instead of tsc.
  *   ~10x faster builds at the cost of no type checking (types are already
  *   verified by the separate `tsc -b` step).  Defaults to false.
+ * @param {boolean} [options.legacyStaticMethods]
+ *   When true, static methods of exported classes stay constructible in UMD output, as in the
+ *   former ES5 bundles (`new BABYLON.Vector3.Zero()`). Defaults to true, except in es6Mode.
  */
 export function commonUMDRollupConfiguration(options) {
     const {
@@ -753,6 +757,7 @@ export function commonUMDRollupConfiguration(options) {
         es5EntryPoint,
         devMode = false,
         es6Mode = false,
+        legacyStaticMethods = !es6Mode,
     } = options;
 
     const production = mode === "production";
@@ -867,6 +872,7 @@ export function commonUMDRollupConfiguration(options) {
         ...(production ? [createTerserPlugin()] : []),
         ...(minToMax && production ? [copyMinToMaxPlugin(resolve(outputPath), primaryFilename, chunkNames)] : []),
         ...(es5EntryPoint && production ? [generateEs5Plugin(resolve(outputPath), primaryFilename, es5EntryPoint)] : []),
+        ...(legacyStaticMethods ? [legacyStaticMethodsPlugin()] : []),
     ];
 
     /**
@@ -979,6 +985,7 @@ export function commonUMDRollupConfiguration(options) {
                 ...(production ? [createTerserPlugin()] : []),
                 ...(minToMax && production ? [copyMinToMaxPlugin(resolve(outputPath), primaryFilename, [chunkName])] : []),
                 ...(es5EntryPoint === chunkName && production ? [generateEs5Plugin(resolve(outputPath), primaryFilename, chunkName)] : []),
+                ...(legacyStaticMethods ? [legacyStaticMethodsPlugin()] : []),
             ];
             return {
                 input: inputFile,
