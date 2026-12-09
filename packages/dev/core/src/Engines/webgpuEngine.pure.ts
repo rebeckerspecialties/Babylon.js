@@ -1507,13 +1507,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._adapterInfo = this._adapter.info;
 
             const deviceDescriptor = this._options.deviceDescriptor ?? {};
-            const requiredFeatures =
-                deviceDescriptor?.requiredFeatures ??
-                (this._options.enableAllFeatures
-                    ? this._adapterSupportedExtensions
-                    : (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing)
-                      ? [WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName]
-                      : undefined);
+            const baseRequiredFeatures =
+                deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
+            const hasViewInstancing = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing);
+            const requiredFeatures = hasViewInstancing
+                ? Array.from(new Set([...(baseRequiredFeatures ?? []), WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName]))
+                : baseRequiredFeatures;
 
             if (requiredFeatures) {
                 const requestedExtensions = requiredFeatures;
