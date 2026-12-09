@@ -1898,7 +1898,18 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
      * @internal
      */
     public static _GetEffectCreationOptions(isAnimationSheetEnabled = false, useLogarithmicDepth = false, applyFog = false): string[] {
-        const effectCreationOption = ["invView", "view", "projection", "textureMask", "translationPivot", "eyePosition"];
+        const effectCreationOption = [
+            "invView",
+            "invViewR",
+            "view",
+            "viewR",
+            "projection",
+            "projectionR",
+            "textureMask",
+            "translationPivot",
+            "eyePosition",
+            "eyePositionR",
+        ];
 
         AddClipPlaneUniforms(effectCreationOption);
 
@@ -1928,6 +1939,9 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             PrepareStringDefinesForClipPlanes(this, this._scene, defines);
             if (this.applyFog && this._scene.fogEnabled && this._scene.fogMode !== Constants.FOGMODE_NONE) {
                 defines.push("#define FOG");
+            }
+            if (this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1) {
+                defines.push("#define MULTIVIEW");
             }
         }
 
@@ -2339,12 +2353,19 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
 
         // Render
         engine.enableEffect(drawWrapper);
+        const defines = effect.defines;
+        const isMultiview = defines.indexOf("#define MULTIVIEW") >= 0;
 
         const viewMatrix = this.defaultViewMatrix ?? this._scene!.getViewMatrix();
         effect.setTexture("diffuseSampler", this.particleTexture);
         effect.setMatrix("view", viewMatrix);
         const projectionMatrix = this.defaultProjectionMatrix ?? this._scene!.getProjectionMatrix();
         effect.setMatrix("projection", projectionMatrix);
+        const viewMatrixR = isMultiview ? (this.defaultViewMatrix ?? this._scene?._viewMatrixR ?? viewMatrix) : viewMatrix;
+        if (isMultiview) {
+            effect.setMatrix("viewR", viewMatrixR);
+            effect.setMatrix("projectionR", this.defaultProjectionMatrix ?? this._scene?._projectionMatrixR ?? projectionMatrix);
+        }
 
         if (this._isAnimationSheetEnabled && this.particleTexture) {
             const baseSize = this.particleTexture.getBaseSize();
@@ -2356,7 +2377,12 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
 
         if (this._isBillboardBased && this._scene) {
             const camera = this._scene.activeCamera!;
-            effect.setVector3("eyePosition", camera.globalPosition);
+            if (isMultiview && camera._rigCameras.length >= 2) {
+                effect.setVector3("eyePosition", camera._rigCameras[0].globalPosition);
+                effect.setVector3("eyePositionR", camera._rigCameras[1].globalPosition);
+            } else {
+                effect.setVector3("eyePosition", camera.globalPosition);
+            }
         }
 
         if (this._rampGradientsTexture) {
@@ -2366,8 +2392,6 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             }
             effect.setTexture("rampSampler", this._rampGradientsTexture);
         }
-
-        const defines = effect.defines;
 
         if (this._scene) {
             BindClipPlane(effect, this, this._scene);
@@ -2380,6 +2404,10 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
         if (defines.indexOf("#define BILLBOARDMODE_ALL") >= 0) {
             viewMatrix.invertToRef(TmpVectors.Matrix[0]);
             effect.setMatrix("invView", TmpVectors.Matrix[0]);
+            if (isMultiview) {
+                viewMatrixR.invertToRef(TmpVectors.Matrix[1]);
+                effect.setMatrix("invViewR", TmpVectors.Matrix[1]);
+            }
         }
 
         if (effect._multiTarget) {

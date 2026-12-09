@@ -159,12 +159,14 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
         const layers = this.scene.effectLayers;
         if (layers && layers.length > 0) {
             this._previousStencilState = this._engine.getStencilBuffer();
+            const isMultiview = !!(camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1 && camera._rigCameras.length >= 2);
             for (const effectLayer of layers) {
                 if (
                     effectLayer.shouldRender() &&
                     (!effectLayer.camera ||
                         (effectLayer.camera.cameraRigMode === Camera.RIG_MODE_NONE && camera === effectLayer.camera) ||
-                        (effectLayer.camera.cameraRigMode !== Camera.RIG_MODE_NONE && effectLayer.camera._rigCameras.indexOf(camera) > -1))
+                        (effectLayer.camera.cameraRigMode !== Camera.RIG_MODE_NONE &&
+                            (effectLayer.camera._rigCameras.indexOf(camera) > -1 || (isMultiview && camera === effectLayer.camera))))
                 ) {
                     this._renderEffects = true;
                     this._needStencil = this._needStencil || effectLayer.needStencil();
@@ -174,8 +176,12 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
                         // The texture's hooks (a highlight layer's blur observers) may draw into the camera's target, whose clear may be
                         // deferred: checked right before it renders, as an earlier layer may have changed them
                         this.scene._clearCameraFrameBufferBeforeRenderTarget(renderTarget, needRebind);
-                        this.scene.incrementRenderId();
-                        renderTarget.render(false, false);
+                        if (isMultiview && typeof (<any>effectLayer)._renderMultiviewMainTexture === "function") {
+                            (<any>effectLayer)._renderMultiviewMainTexture(camera);
+                        } else {
+                            this.scene.incrementRenderId();
+                            renderTarget.render(false, false);
+                        }
                         needRebind = true;
                     }
                 }

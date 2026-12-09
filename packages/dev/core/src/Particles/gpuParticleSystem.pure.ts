@@ -1738,7 +1738,20 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @internal
      */
     public static _GetEffectCreationOptions(isAnimationSheetEnabled = false, useLogarithmicDepth = false, applyFog = false): string[] {
-        const effectCreationOption = ["emitterWM", "worldOffset", "view", "projection", "colorDead", "invView", "translationPivot", "eyePosition"];
+        const effectCreationOption = [
+            "emitterWM",
+            "worldOffset",
+            "view",
+            "viewR",
+            "projection",
+            "projectionR",
+            "colorDead",
+            "invView",
+            "invViewR",
+            "translationPivot",
+            "eyePosition",
+            "eyePositionR",
+        ];
         AddClipPlaneUniforms(effectCreationOption);
 
         if (isAnimationSheetEnabled) {
@@ -1767,6 +1780,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             PrepareStringDefinesForClipPlanes(this, this._scene, defines);
             if (this.applyFog && this._scene.fogEnabled && this._scene.fogMode !== Scene.FOGMODE_NONE) {
                 defines.push("#define FOG");
+            }
+            if (this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1) {
+                defines.push("#define MULTIVIEW");
             }
         }
 
@@ -2173,10 +2189,17 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         const effect = drawWrapper.effect!;
 
         this._engine.enableEffect(drawWrapper);
+        const defines = effect.defines;
+        const isMultiview = defines.indexOf("#define MULTIVIEW") >= 0;
         const viewMatrix = this._scene?.getViewMatrix() || Matrix.IdentityReadOnly;
         effect.setMatrix("view", viewMatrix);
         const projectionMatrix = this.defaultProjectionMatrix ?? this._scene!.getProjectionMatrix();
         effect.setMatrix("projection", projectionMatrix);
+        const viewMatrixR = isMultiview ? (this._scene?._viewMatrixR ?? viewMatrix) : viewMatrix;
+        if (isMultiview) {
+            effect.setMatrix("viewR", viewMatrixR);
+            effect.setMatrix("projectionR", this.defaultProjectionMatrix ?? this._scene?._projectionMatrixR ?? projectionMatrix);
+        }
         effect.setTexture("diffuseSampler", this.particleTexture);
         effect.setVector2("translationPivot", this.translationPivot);
         const worldOffset = this.worldOffset.subtractToRef(this._scene?.floatingOriginOffset || Vector3.ZeroReadOnly, TmpVectors.Vector3[0]);
@@ -2197,10 +2220,13 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
         if (this._isBillboardBased && this._scene) {
             const camera = this._scene.activeCamera!;
-            effect.setVector3("eyePosition", camera.globalPosition);
+            if (isMultiview && camera._rigCameras.length >= 2) {
+                effect.setVector3("eyePosition", camera._rigCameras[0].globalPosition);
+                effect.setVector3("eyePositionR", camera._rigCameras[1].globalPosition);
+            } else {
+                effect.setVector3("eyePosition", camera.globalPosition);
+            }
         }
-
-        const defines = effect.defines;
 
         if (this._scene) {
             BindClipPlane(effect, this, this._scene);
@@ -2213,6 +2239,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         if (defines.indexOf("#define BILLBOARDMODE_ALL") >= 0) {
             viewMatrix.invertToRef(TmpVectors.Matrix[1]);
             effect.setMatrix("invView", TmpVectors.Matrix[1]);
+            if (isMultiview) {
+                viewMatrixR.invertToRef(TmpVectors.Matrix[2]);
+                effect.setMatrix("invViewR", TmpVectors.Matrix[2]);
+            }
         }
 
         if (effect._multiTarget) {

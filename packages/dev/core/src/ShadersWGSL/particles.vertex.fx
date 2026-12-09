@@ -20,6 +20,10 @@ attribute offset: vec2f;
 // Uniforms
 uniform view: mat4x4f;
 uniform projection: mat4x4f;
+#ifdef MULTIVIEW
+uniform viewR: mat4x4f;
+uniform projectionR: mat4x4f;
+#endif
 uniform translationPivot: vec2f;
 
 #ifdef PREPASS
@@ -65,6 +69,9 @@ varying remapRanges: vec4f;
 
 #if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
 uniform invView: mat4x4f;
+#ifdef MULTIVIEW
+uniform invViewR: mat4x4f;
+#endif
 #endif
 #include<clipPlaneVertexDeclaration>
 #include<fogVertexDeclaration>
@@ -72,6 +79,9 @@ uniform invView: mat4x4f;
 
 #ifdef BILLBOARD
 	uniform eyePosition: vec3f;
+#ifdef MULTIVIEW
+	uniform eyePositionR: vec3f;
+#endif
 #endif
 
 fn rotate(yaxis: vec3f, rotatedCorner: vec3f) -> vec3f {
@@ -129,6 +139,27 @@ fn main(input : VertexInputs) -> FragmentInputs {
 
 #define CUSTOM_VERTEX_MAIN_BEGIN
 
+	var activeView: mat4x4f = uniforms.view;
+	var activeProjection: mat4x4f = uniforms.projection;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+	var activeInvView: mat4x4f = uniforms.invView;
+#endif
+#ifdef BILLBOARD
+	var activeEyePosition: vec3f = uniforms.eyePosition;
+#endif
+#ifdef MULTIVIEW
+	if (vertexInputs.viewIndex != 0u) {
+		activeView = uniforms.viewR;
+		activeProjection = uniforms.projectionR;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+		activeInvView = uniforms.invViewR;
+#endif
+#ifdef BILLBOARD
+		activeEyePosition = uniforms.eyePositionR;
+#endif
+	}
+#endif
+
 	var cornerPos: vec2f;
 	var vPositionW: vec3f;
 #ifdef PREPASS
@@ -146,7 +177,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	rotatedCorner.z = cornerPos.x * sin(vertexInputs.angle) + cornerPos.y * cos(vertexInputs.angle) + uniforms.translationPivot.y;
 	rotatedCorner.y = 0.;
 
-	var yaxis: vec3f = vertexInputs.position - uniforms.eyePosition;
+	var yaxis: vec3f = vertexInputs.position - activeEyePosition;
 	yaxis.y = 0.;
 
 	vPositionW = rotate(normalize(yaxis), rotatedCorner);
@@ -154,29 +185,29 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	geometryNormalW = normalize(yaxis);
 #endif
 
-	var viewPos: vec3f = (uniforms.view *  vec4f(vPositionW, 1.0)).xyz;
+	var viewPos: vec3f = (activeView *  vec4f(vPositionW, 1.0)).xyz;
 #elif defined(BILLBOARDSTRETCHED)
 	rotatedCorner.x = cornerPos.x * cos(vertexInputs.angle) - cornerPos.y * sin(vertexInputs.angle) + uniforms.translationPivot.x;
 	rotatedCorner.y = cornerPos.x * sin(vertexInputs.angle) + cornerPos.y * cos(vertexInputs.angle) + uniforms.translationPivot.y;
 	rotatedCorner.z = 0.;
 
-	var toCamera: vec3f = vertexInputs.position - uniforms.eyePosition;
+	var toCamera: vec3f = vertexInputs.position - activeEyePosition;
 	vPositionW = rotateAlign(toCamera, rotatedCorner);
 #ifdef PREPASS
 	geometryNormalW = stretchedNormal(toCamera, vertexInputs.direction);
 #endif
 
-	var viewPos: vec3f = (uniforms.view *  vec4f(vPositionW, 1.0)).xyz;
+	var viewPos: vec3f = (activeView *  vec4f(vPositionW, 1.0)).xyz;
 #else
 	rotatedCorner.x = cornerPos.x * cos(vertexInputs.angle) - cornerPos.y * sin(vertexInputs.angle) + uniforms.translationPivot.x;
 	rotatedCorner.y = cornerPos.x * sin(vertexInputs.angle) + cornerPos.y * cos(vertexInputs.angle) + uniforms.translationPivot.y;
 	rotatedCorner.z = 0.;
 
-	var viewPos: vec3f = (uniforms.view *  vec4f(vertexInputs.position, 1.0)).xyz + rotatedCorner;
+	var viewPos: vec3f = (activeView *  vec4f(vertexInputs.position, 1.0)).xyz + rotatedCorner;
 
-    vPositionW = (uniforms.invView *  vec4f(viewPos, 1)).xyz;
+    vPositionW = (activeInvView *  vec4f(viewPos, 1)).xyz;
 #ifdef PREPASS
-	geometryNormalW = normalize((uniforms.invView * vec4f(0.0, 0.0, 1.0, 0.0)).xyz);
+	geometryNormalW = normalize((activeInvView * vec4f(0.0, 0.0, 1.0, 0.0)).xyz);
 #endif
 #endif
 
@@ -185,7 +216,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #endif
 
 	// Position
-	vertexOutputs.position = uniforms.projection *  vec4f(viewPos, 1.0);
+	vertexOutputs.position = activeProjection *  vec4f(viewPos, 1.0);
 #else
 	// Rotate
 	var rotatedCorner: vec3f;
@@ -199,7 +230,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	geometryNormalW = yaxis;
 #endif
 
-	vertexOutputs.position = uniforms.projection * uniforms.view *  vec4f(vPositionW, 1.0);
+	vertexOutputs.position = activeProjection * activeView *  vec4f(vPositionW, 1.0);
 #endif
 	vertexOutputs.vColor = vertexInputs.color;
 
@@ -226,10 +257,10 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	#include<logDepthVertex>
 
 #ifdef PREPASS
-	let geometryViewPosition: vec4f = uniforms.view * vec4f(vPositionW, 1.0);
+	let geometryViewPosition: vec4f = activeView * vec4f(vPositionW, 1.0);
 #if defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL)
-	var geometryNormalV = normalize((uniforms.view * vec4f(geometryNormalW, 0.0)).xyz);
-	let geometryViewDirection = select(vec3f(0.0, 0.0, geometryViewPosition.z), geometryViewPosition.xyz, uniforms.projection[3][3] == 0.0);
+	var geometryNormalV = normalize((activeView * vec4f(geometryNormalW, 0.0)).xyz);
+	let geometryViewDirection = select(vec3f(0.0, 0.0, geometryViewPosition.z), geometryViewPosition.xyz, activeProjection[3][3] == 0.0);
 	if (dot(geometryNormalV, geometryViewDirection) > 0.0) {
 		geometryNormalV = -geometryNormalV;
 		geometryNormalW = -geometryNormalW;
@@ -249,7 +280,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		var geometryRenderPosition = vPositionW;
 		#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
 			// invView can contain absolute camera translation in floating-origin mode.
-			geometryRenderPosition = vertexInputs.position + (uniforms.invView * vec4f(rotatedCorner, 0.0)).xyz;
+			geometryRenderPosition = vertexInputs.position + (activeInvView * vec4f(rotatedCorner, 0.0)).xyz;
 		#endif
 		vertexOutputs.vPosition = (uniforms.inverseEmitterWM * vec4f(geometryRenderPosition - uniforms.geometryWorldOffset, 1.0)).xyz;
 	#else

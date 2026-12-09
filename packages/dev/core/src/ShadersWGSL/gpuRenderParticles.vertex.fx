@@ -1,5 +1,9 @@
 uniform view: mat4x4f;
 uniform projection: mat4x4f;
+#ifdef MULTIVIEW
+uniform viewR: mat4x4f;
+uniform projectionR: mat4x4f;
+#endif
 uniform translationPivot: vec2f;
 uniform worldOffset: vec3f;
 #ifdef LOCAL
@@ -55,6 +59,9 @@ varying vPositionW: vec3f;
 
 #if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
 uniform invView: mat4x4f;
+#ifdef MULTIVIEW
+uniform invViewR: mat4x4f;
+#endif
 #endif
 
 #include<clipPlaneVertexDeclaration>
@@ -78,6 +85,9 @@ uniform sheetInfos: vec3f;
 
 #ifdef BILLBOARD
 uniform eyePosition: vec3f;
+#ifdef MULTIVIEW
+uniform eyePositionR: vec3f;
+#endif
 #endif
 
 fn particleBasePosition() -> vec3f {
@@ -128,6 +138,26 @@ fn stretchedNormal(toCamera: vec3f, stretchDirection: vec3f) -> vec3f {
 
 @vertex
 fn main(input: VertexInputs) -> FragmentInputs {
+    var activeView: mat4x4f = uniforms.view;
+    var activeProjection: mat4x4f = uniforms.projection;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+    var activeInvView: mat4x4f = uniforms.invView;
+#endif
+#ifdef BILLBOARD
+    var activeEyePosition: vec3f = uniforms.eyePosition;
+#endif
+#ifdef MULTIVIEW
+    if (vertexInputs.viewIndex != 0u) {
+        activeView = uniforms.viewR;
+        activeProjection = uniforms.projectionR;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+        activeInvView = uniforms.invViewR;
+#endif
+#ifdef BILLBOARD
+        activeEyePosition = uniforms.eyePositionR;
+#endif
+    }
+#endif
 #ifdef PREPASS
     var geometryNormalW: vec3f;
 #endif
@@ -171,14 +201,14 @@ fn main(input: VertexInputs) -> FragmentInputs {
     rotatedCorner.x += uniforms.translationPivot.x;
     rotatedCorner.z += uniforms.translationPivot.y;
 
-    var yaxis: vec3f = vertexInputs.position + uniforms.worldOffset - uniforms.eyePosition;
+    var yaxis: vec3f = vertexInputs.position + uniforms.worldOffset - activeEyePosition;
     yaxis.y = 0.0;
     vertexOutputs.vPositionW = rotate(normalize(yaxis), rotatedCorner.xyz);
 #ifdef PREPASS
     geometryNormalW = normalize(yaxis);
 #endif
 
-    let viewPosition: vec4f = uniforms.view * vec4f(vertexOutputs.vPositionW, 1.0);
+    let viewPosition: vec4f = activeView * vec4f(vertexOutputs.vPositionW, 1.0);
 #elif defined(BILLBOARDSTRETCHED)
     rotatedCorner.x = cornerPos.x * cos(vertexInputs.angle) - cornerPos.y * sin(vertexInputs.angle);
     rotatedCorner.y = cornerPos.x * sin(vertexInputs.angle) + cornerPos.y * cos(vertexInputs.angle);
@@ -186,7 +216,7 @@ fn main(input: VertexInputs) -> FragmentInputs {
     rotatedCorner.x += uniforms.translationPivot.x;
     rotatedCorner.y += uniforms.translationPivot.y;
 
-    let toCamera: vec3f = vertexInputs.position + uniforms.worldOffset - uniforms.eyePosition;
+    let toCamera: vec3f = vertexInputs.position + uniforms.worldOffset - activeEyePosition;
     vertexOutputs.vPositionW = rotateAlign(toCamera, rotatedCorner.xyz);
 #ifdef PREPASS
 #ifdef BILLBOARDSTRETCHED_LOCAL
@@ -196,7 +226,7 @@ fn main(input: VertexInputs) -> FragmentInputs {
 #endif
 #endif
 
-    let viewPosition: vec4f = uniforms.view * vec4f(vertexOutputs.vPositionW, 1.0);
+    let viewPosition: vec4f = activeView * vec4f(vertexOutputs.vPositionW, 1.0);
 #else
     rotatedCorner.x = cornerPos.x * cos(vertexInputs.angle) - cornerPos.y * sin(vertexInputs.angle);
     rotatedCorner.y = cornerPos.x * sin(vertexInputs.angle) + cornerPos.y * cos(vertexInputs.angle);
@@ -204,10 +234,10 @@ fn main(input: VertexInputs) -> FragmentInputs {
     rotatedCorner.x += uniforms.translationPivot.x;
     rotatedCorner.y += uniforms.translationPivot.y;
 
-    let viewPosition: vec4f = uniforms.view * vec4f(particleBasePosition(), 1.0) + rotatedCorner;
-    vertexOutputs.vPositionW = (uniforms.invView * viewPosition).xyz;
+    let viewPosition: vec4f = activeView * vec4f(particleBasePosition(), 1.0) + rotatedCorner;
+    vertexOutputs.vPositionW = (activeInvView * viewPosition).xyz;
 #ifdef PREPASS
-    geometryNormalW = normalize((uniforms.invView * vec4f(0.0, 0.0, 1.0, 0.0)).xyz);
+    geometryNormalW = normalize((activeInvView * vec4f(0.0, 0.0, 1.0, 0.0)).xyz);
 #endif
 #endif
 
@@ -225,10 +255,10 @@ fn main(input: VertexInputs) -> FragmentInputs {
     geometryNormalW = yaxis;
 #endif
 
-    let viewPosition: vec4f = uniforms.view * vec4f(vertexOutputs.vPositionW, 1.0);
+    let viewPosition: vec4f = activeView * vec4f(vertexOutputs.vPositionW, 1.0);
 #endif
 
-    vertexOutputs.position = uniforms.projection * viewPosition;
+    vertexOutputs.position = activeProjection * viewPosition;
 
 #if defined(CLIPPLANE) || defined(CLIPPLANE2) || defined(CLIPPLANE3) || defined(CLIPPLANE4) || defined(CLIPPLANE5) || defined(CLIPPLANE6) || defined(FOG)
     let worldPos: vec4f = vec4f(vertexOutputs.vPositionW, 1.0);
@@ -238,10 +268,10 @@ fn main(input: VertexInputs) -> FragmentInputs {
     #include<logDepthVertex>
 
 #ifdef PREPASS
-    let geometryViewPosition: vec4f = uniforms.view * vec4f(vertexOutputs.vPositionW, 1.0);
+    let geometryViewPosition: vec4f = activeView * vec4f(vertexOutputs.vPositionW, 1.0);
 #if defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL)
-    var geometryNormalV = normalize((uniforms.view * vec4f(geometryNormalW, 0.0)).xyz);
-    let geometryViewDirection = select(vec3f(0.0, 0.0, geometryViewPosition.z), geometryViewPosition.xyz, uniforms.projection[3][3] == 0.0);
+    var geometryNormalV = normalize((activeView * vec4f(geometryNormalW, 0.0)).xyz);
+    let geometryViewDirection = select(vec3f(0.0, 0.0, geometryViewPosition.z), geometryViewPosition.xyz, activeProjection[3][3] == 0.0);
     if (dot(geometryNormalV, geometryViewDirection) > 0.0) {
         geometryNormalV = -geometryNormalV;
         geometryNormalW = -geometryNormalW;
@@ -260,7 +290,7 @@ fn main(input: VertexInputs) -> FragmentInputs {
 #ifdef LOCAL
     var geometryRenderPosition = vertexOutputs.vPositionW;
     #if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
-        geometryRenderPosition = particleBasePosition() + (uniforms.invView * vec4f(rotatedCorner.xyz, 0.0)).xyz;
+        geometryRenderPosition = particleBasePosition() + (activeInvView * vec4f(rotatedCorner.xyz, 0.0)).xyz;
     #endif
     vertexOutputs.vPosition = (uniforms.inverseEmitterWM * vec4f(geometryRenderPosition - uniforms.worldOffset, 1.0)).xyz;
 #else
