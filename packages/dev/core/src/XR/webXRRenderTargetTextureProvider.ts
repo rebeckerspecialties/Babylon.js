@@ -94,10 +94,13 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
         multiview: boolean,
         options?: RenderTargetTextureOptions
     ): RenderTargetTexture {
-        if (multiview) {
+        if (multiview && !colorTexture) {
             // The multiview color/depth array wiring is not implemented on this API-agnostic hook yet.
             // The WebGL provider still owns the array path via its own _createRenderTargetTexture.
             throw new Error("Multiview render targets are not yet supported by the API-agnostic render target creation path.");
+        }
+        if (multiview && colorTexture) {
+            colorTexture.isMultiview = true;
         }
         const renderTargetTexture = this._createRenderTargetTextureShell(width, height, multiview, options);
         const renderTargetWrapper = renderTargetTexture.renderTarget!;

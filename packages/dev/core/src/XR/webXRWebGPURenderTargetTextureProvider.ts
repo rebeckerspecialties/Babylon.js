@@ -68,16 +68,18 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
         return this._engine as WebGPUEngine;
     }
 
-    private _wrapColorTexture(texture: GPUTexture): InternalTexture {
+    private _wrapColorTexture(texture: GPUTexture, multiview = false): InternalTexture {
         const internal = this._webgpuEngine.wrapWebGPUTexture(texture, false);
         internal.samples = texture.sampleCount;
-        internal.is2DArray = texture.depthOrArrayLayers > 1;
-        internal.depth = texture.depthOrArrayLayers;
+        internal.is2DArray = multiview || texture.depthOrArrayLayers > 1;
+        internal.depth = multiview ? Math.max(2, texture.depthOrArrayLayers) : texture.depthOrArrayLayers;
+        internal.isMultiview = multiview;
         return internal;
     }
 
-    private _wrapDepthTexture(texture: GPUTexture, depthStencilFormat: GPUTextureFormat): InternalTexture {
-        const internalTexture = this._wrapColorTexture(texture);
+    private _wrapDepthTexture(texture: GPUTexture, depthStencilFormat: GPUTextureFormat, multiview = false): InternalTexture {
+        const internalTexture = this._wrapColorTexture(texture, multiview);
+        internalTexture.isMultiview = false;
         // The engine derives the color attachment format automatically from the wrapped hardware texture,
         // but the depth attachment format is read from the Babylon InternalTexture.format, which
         // wrapWebGPUTexture does not set. Assign it here from the format the layer was created with.
@@ -86,9 +88,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     }
 
     /**
-     * Builds the render target shell as a {@link WebXRLayerRenderTargetTexture} for the single-view path so
-     * each eye can bind its own array layer of a layered projection-layer texture. Multiview is not yet
-     * supported on this WebGPU path and is delegated to the base implementation.
+     * Builds the render target shell as a {@link WebXRLayerRenderTargetTexture} for both single-view and
+     * multiview WebGPU projection layers.
      * @param width the width of the render target
      * @param height the height of the render target
      * @param multiview whether the render target should be a multiview render target
@@ -96,10 +97,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * @returns the created (but not yet registered) render target texture
      */
     protected override _createRenderTargetTextureShell(width: number, height: number, multiview: boolean, options?: RenderTargetTextureOptions): RenderTargetTexture {
-        if (multiview) {
-            return super._createRenderTargetTextureShell(width, height, multiview);
-        }
         const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", { width, height }, this._scene, options);
+        renderTargetTexture.isMultiview = multiview;
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;
         // the XR compositor reads it, not a material
         renderTargetTexture._usedOnlyAsCameraOutput = true;
@@ -131,9 +130,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
         multiview: boolean,
         existingObjectRenderer?: ObjectRenderer
     ): WebXRLayerRenderTargetTexture {
-        const color = this._wrapColorTexture(colorTexture);
-        const depth = depthStencilTexture && depthStencilFormat ? this._wrapDepthTexture(depthStencilTexture, depthStencilFormat) : null;
-        // Single-view (the only path here) always builds a WebXRLayerRenderTargetTexture via the shell override above.
+        const color = this._wrapColorTexture(colorTexture, multiview);
+        const depth = depthStencilTexture && depthStencilFormat ? this._wrapDepthTexture(depthStencilTexture, depthStencilFormat, multiview) : null;
         const options = { existingObjectRenderer, colorAttachment: color, generateDepthBuffer: !depth };
         const renderTargetTexture = this._createRenderTargetTextureInternal(width, height, color, depth, multiview, options) as WebXRLayerRenderTargetTexture;
         this._attachPerEyeClearObserver(renderTargetTexture);
@@ -227,11 +225,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      */
     protected _updateRenderTargetTextureFromGPUTextures(renderTargetTexture: RenderTargetTexture, colorTexture: GPUTexture, depthStencilTexture: Nullable<GPUTexture>): void {
         const color = renderTargetTexture._texture;
-        if (color) {
+        if (color && color._hardwareTexture?.underlyingResource !== colorTexture) {
             this._webgpuEngine.updateWrappedWebGPUTexture(color, colorTexture);
         }
         const depth = renderTargetTexture.renderTarget?._depthStencilTexture;
-        if (depth && depthStencilTexture) {
+        if (depth && depthStencilTexture && depth._hardwareTexture?.underlyingResource !== depthStencilTexture) {
             this._webgpuEngine.updateWrappedWebGPUTexture(depth, depthStencilTexture);
         }
     }

@@ -1472,9 +1472,9 @@ export class WebGPUTextureManager {
         return gpuTextureWrapper;
     }
 
-    public createMSAATexture(gpuTexture: GPUTexture, format: GPUTextureFormat, samples: number) {
+    public createMSAATexture(gpuTexture: GPUTexture, format: GPUTextureFormat, samples: number, layers = 1) {
         return this.createTexture(
-            { width: gpuTexture.width, height: gpuTexture.height, layers: 1 },
+            { width: gpuTexture.width, height: gpuTexture.height, layers },
             false,
             false,
             false,

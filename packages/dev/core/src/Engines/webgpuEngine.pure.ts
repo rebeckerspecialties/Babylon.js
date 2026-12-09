@@ -1507,7 +1507,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._adapterInfo = this._adapter.info;
 
             const deviceDescriptor = this._options.deviceDescriptor ?? {};
-            const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
+            const requiredFeatures =
+                deviceDescriptor?.requiredFeatures ??
+                (this._options.enableAllFeatures
+                    ? this._adapterSupportedExtensions
+                    : (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing)
+                      ? [WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName]
+                      : undefined);
 
             if (requiredFeatures) {
                 const requestedExtensions = requiredFeatures;
@@ -2344,7 +2350,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 typeof BigUint64Array !== "undefined" && this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TimestampQuery) !== -1 ? (true as any) : undefined,
             supportOcclusionQuery: typeof BigUint64Array !== "undefined",
             canUseTimestampForTimerQuery: true,
-            multiview: false,
+            multiview: (this._deviceEnabledExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing),
             oculusMultiview: false,
             parallelShaderCompile: undefined,
             blendMinMax: true,
@@ -5436,6 +5442,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const rtWrapper = renderTargetWrapper as WebGPURenderTargetWrapper;
         const sampleCount = renderTargetWrapper.samples;
         const useMSAA = sampleCount > 1;
+        const isMultiview = !!(rtWrapper.texture?.isMultiview);
+        const viewCount = isMultiview ? Math.max(2, rtWrapper.texture?.depth || 2) : 1;
+        this._cacheRenderPipeline.setViewCount(viewCount);
 
         const depthStencilTexture = rtWrapper._depthStencilTexture;
         const gpuDepthStencilWrapper = depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
@@ -5448,7 +5457,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         let format: GPUTextureFormat | undefined;
 
         if (useMSAA) {
-            const gpuMSAATexture = gpuDepthStencilWrapper?.getMSAATexture(sampleCount);
+            const gpuMSAATexture = gpuDepthStencilWrapper?.getMSAATexture(sampleCount, 0, isMultiview ? viewCount : 1);
 
             depthStencilView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.depthAttachmentViewDescriptor!) : undefined;
             format = gpuMSAATexture?.format;
@@ -5500,20 +5509,32 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 const gpuMRTTexture = gpuMRTWrapper?.underlyingResource;
                 if (gpuMRTWrapper && gpuMRTTexture) {
                     const depthSlice = mrtTexture.is3D ? (rtWrapper.layerIndices?.[i] ?? 0) : undefined;
-                    const baseArrayLayer = rtWrapper.getBaseArrayLayer(i);
-                    const gpuMSAATexture = useMSAA ? gpuMRTWrapper.getMSAATexture(sampleCount, mrtTexture.is3D ? depthSlice : baseArrayLayer) : undefined;
+                    const baseArrayLayer = isMultiview ? 0 : rtWrapper.getBaseArrayLayer(i);
+                    const gpuMSAATexture = useMSAA
+                        ? gpuMRTWrapper.getMSAATexture(sampleCount, isMultiview ? 0 : mrtTexture.is3D ? depthSlice : baseArrayLayer, isMultiview ? viewCount : 1)
+                        : undefined;
 
                     const viewDescriptor = {
                         ...this._rttRenderPassWrapper.colorAttachmentViewDescriptor!,
-                        dimension: mrtTexture.is3D ? WebGPUConstants.TextureViewDimension.E3d : WebGPUConstants.TextureViewDimension.E2d,
+                        dimension: isMultiview
+                            ? WebGPUConstants.TextureViewDimension.E2dArray
+                            : mrtTexture.is3D
+                              ? WebGPUConstants.TextureViewDimension.E3d
+                              : WebGPUConstants.TextureViewDimension.E2d,
                         format: gpuMRTWrapper.format,
                         baseArrayLayer,
+                        arrayLayerCount: isMultiview ? viewCount : 1,
                     };
                     const msaaViewDescriptor = {
                         ...this._rttRenderPassWrapper.colorAttachmentViewDescriptor!,
-                        dimension: mrtTexture.is3D ? WebGPUConstants.TextureViewDimension.E3d : WebGPUConstants.TextureViewDimension.E2d,
+                        dimension: isMultiview
+                            ? WebGPUConstants.TextureViewDimension.E2dArray
+                            : mrtTexture.is3D
+                              ? WebGPUConstants.TextureViewDimension.E3d
+                              : WebGPUConstants.TextureViewDimension.E2d,
                         format: gpuMRTWrapper.format,
                         baseArrayLayer: 0,
+                        arrayLayerCount: isMultiview ? viewCount : 1,
                     };
                     const isRtInteger = IsIntegerTextureFormat(mrtTexture.format);
                     const isRtUnsignedInteger = IsUnsignedIntegerTextureType(mrtTexture.type);
@@ -5543,7 +5564,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 const depthSlice = rtWrapper.is3D ? this._rttRenderPassWrapper.colorAttachmentDepthSlice : undefined;
                 const layerIndex = depthSlice ?? this._rttRenderPassWrapper.colorAttachmentViewDescriptor!.baseArrayLayer;
 
-                const gpuMSAATexture = useMSAA ? gpuWrapper.getMSAATexture(sampleCount, layerIndex) : undefined;
+                const gpuMSAATexture = useMSAA ? gpuWrapper.getMSAATexture(sampleCount, isMultiview ? 0 : layerIndex, isMultiview ? viewCount : 1) : undefined;
                 const colorTextureView = this._cacheTextureViews.getView(gpuTexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!);
                 const colorMSAATextureView = gpuMSAATexture
                     ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!)
@@ -5590,6 +5611,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     : undefined,
             occlusionQuerySet: this._occlusionQuery?.hasQueries ? this._occlusionQuery.querySet : undefined,
         };
+        if (isMultiview) {
+            (this._rttRenderPassWrapper.renderPassDescriptor as { viewCount?: number }).viewCount = viewCount;
+        }
         this._timestampQuery.startPass(this._rttRenderPassWrapper.renderPassDescriptor, this._timestampIndex);
         this._currentRenderPass = this._renderEncoder.beginRenderPass(this._rttRenderPassWrapper.renderPassDescriptor);
         this._setRenderTargetPassExtent(rtWrapper);
@@ -5605,6 +5629,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _startMainRenderPass(setClearStates: boolean, clearColor?: Nullable<IColor4Like>, clearDepth?: boolean, clearStencil?: boolean): void {
         this._endCurrentRenderPass();
+        this._cacheRenderPipeline.setViewCount(1);
 
         if (this.useReverseDepthBuffer) {
             this.setDepthFunctionToGreaterOrEqual();
@@ -5705,14 +5730,22 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._setDepthTextureFormat(this._rttRenderPassWrapper);
         this._setColorFormat(this._rttRenderPassWrapper);
 
+        const isMultiview = !!(texture.texture?.isMultiview);
+        const viewCount = isMultiview ? Math.max(2, texture.texture?.depth || 2) : 1;
+        this._cacheRenderPipeline.setViewCount(viewCount);
+
         this._rttRenderPassWrapper.colorAttachmentViewDescriptor = {
             label: texture.label ? texture.label + " - Color Attachment View" : "RTT - Color Attachment View",
             format: this._colorFormat as GPUTextureFormat,
-            dimension: texture.is3D ? WebGPUConstants.TextureViewDimension.E3d : WebGPUConstants.TextureViewDimension.E2d,
+            dimension: isMultiview
+                ? WebGPUConstants.TextureViewDimension.E2dArray
+                : texture.is3D
+                  ? WebGPUConstants.TextureViewDimension.E3d
+                  : WebGPUConstants.TextureViewDimension.E2d,
             mipLevelCount: 1,
-            baseArrayLayer: texture.is3D ? 0 : texture.isCube ? layer * 6 + faceIndex : layer,
+            baseArrayLayer: isMultiview ? 0 : texture.is3D ? 0 : texture.isCube ? layer * 6 + faceIndex : layer,
             baseMipLevel: lodLevel,
-            arrayLayerCount: 1,
+            arrayLayerCount: isMultiview ? viewCount : 1,
             aspect: WebGPUConstants.TextureAspect.All,
         };
         this._rttRenderPassWrapper.colorAttachmentDepthSlice = texture.is3D ? layer : undefined;
@@ -5720,16 +5753,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._rttRenderPassWrapper.depthAttachmentViewDescriptor = {
             label: texture.label ? texture.label + " - Depth Attachment View" : "RTT - Depth Attachment View",
             format: this._depthTextureFormat!,
-            dimension: depthStencilTexture && depthStencilTexture.is3D ? WebGPUConstants.TextureViewDimension.E3d : WebGPUConstants.TextureViewDimension.E2d,
+            dimension: isMultiview
+                ? WebGPUConstants.TextureViewDimension.E2dArray
+                : depthStencilTexture && depthStencilTexture.is3D
+                  ? WebGPUConstants.TextureViewDimension.E3d
+                  : WebGPUConstants.TextureViewDimension.E2d,
             mipLevelCount: 1,
             baseArrayLayer:
-                !depthStencilTexture || ((texture as WebGPURenderTargetWrapper)._disableEngineYFlip && !depthStencilTexture.is2DArray)
+                isMultiview || !depthStencilTexture || ((texture as WebGPURenderTargetWrapper)._disableEngineYFlip && !depthStencilTexture.is2DArray)
                     ? 0
                     : depthStencilTexture.isCube
                       ? layer * 6 + faceIndex
                       : layer,
             baseMipLevel: 0,
-            arrayLayerCount: 1,
+            arrayLayerCount: isMultiview ? viewCount : 1,
             aspect: WebGPUConstants.TextureAspect.All,
         };
 
@@ -5793,6 +5830,100 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._mrtAttachments = [];
         this._cacheRenderPipeline.setMRT([]);
         this._cacheRenderPipeline.setMRTAttachments(this._mrtAttachments);
+        this._cacheRenderPipeline.setViewCount(1);
+    }
+
+    /**
+     * Creates a multiview render target wrapper backed by 2-layer 2D array textures.
+     * @param width defines the width of the render target
+     * @param height defines the height of the render target
+     * @param colorTexture defines an optional existing 2-layer color texture to attach
+     * @param depthStencilTexture defines an optional existing 2-layer depth/stencil texture to attach
+     * @returns the created multiview render target wrapper
+     */
+    public createMultiviewRenderTargetTexture(
+        width: number,
+        height: number,
+        colorTexture?: InternalTexture | GPUTexture,
+        depthStencilTexture?: InternalTexture | GPUTexture
+    ): RenderTargetWrapper {
+        if (!this.getCaps().multiview) {
+            // eslint-disable-next-line no-throw-literal
+            throw "Multiview is not supported";
+        }
+
+        const isInternal = (v: unknown): v is InternalTexture => !!v && typeof (v as InternalTexture)._hardwareTexture !== "undefined";
+        const colorInternal = isInternal(colorTexture)
+            ? colorTexture
+            : colorTexture
+              ? this.wrapWebGPUTexture(colorTexture, false)
+              : undefined;
+        const depthInternal = isInternal(depthStencilTexture)
+            ? depthStencilTexture
+            : depthStencilTexture
+              ? this.wrapWebGPUTexture(depthStencilTexture, false)
+              : undefined;
+
+        const rtWrapper = this.createRenderTargetTexture(
+            { width, height, layers: 2 },
+            {
+                colorAttachment: colorInternal,
+                generateMipMaps: false,
+                generateDepthBuffer: !depthInternal,
+                generateStencilBuffer: !depthInternal,
+                samplingMode: Constants.TEXTURE_BILINEAR_SAMPLINGMODE,
+                label: "MultiviewRenderTarget",
+            }
+        );
+
+        if (rtWrapper.texture) {
+            rtWrapper.texture.isMultiview = true;
+            rtWrapper.texture.is2DArray = true;
+            rtWrapper.texture.depth = 2;
+        }
+        if (depthInternal) {
+            depthInternal.is2DArray = true;
+            depthInternal.depth = 2;
+            rtWrapper.setDepthStencilTexture(depthInternal);
+        }
+
+        return rtWrapper;
+    }
+
+    /**
+     * Binds a multiview render target wrapper so subsequent draws render both stereo views in one pass.
+     * @param multiviewTexture defines the multiview render target wrapper to bind
+     */
+    public bindMultiviewFramebuffer(multiviewTexture: RenderTargetWrapper): void {
+        if (multiviewTexture.texture) {
+            multiviewTexture.texture.isMultiview = true;
+        }
+        this.bindFramebuffer(multiviewTexture, 0, undefined, undefined, true, 0, 0);
+    }
+
+    /**
+     * Copies a single stereo eye layer from each 2-layer multiview attachment into its single-view target texture.
+     * @param layers defines the 2-layer source render targets
+     * @param layer defines the eye layer index (0 or 1)
+     * @param targets defines the destination single-view internal textures
+     * @internal
+     */
+    public _copyMultiviewLayer(layers: RenderTargetWrapper[], layer: number, targets: InternalTexture[]): void {
+        this._endCurrentRenderPass();
+        for (let index = 0; index < layers.length; index++) {
+            const source = layers[index].texture;
+            const target = targets[index];
+            const srcGpu = (source?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+            const dstGpu = (target?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+            if (!srcGpu || !dstGpu || !source) {
+                continue;
+            }
+            this._renderEncoder.copyTextureToTexture(
+                { texture: srcGpu, origin: { x: 0, y: 0, z: layer } },
+                { texture: dstGpu, origin: { x: 0, y: 0, z: 0 } },
+                { width: Math.min(source.width, target.width), height: Math.min(source.height, target.height), depthOrArrayLayers: 1 }
+            );
+        }
     }
 
     private _resolveAndGenerateMipMapsFramebuffer(texture: RenderTargetWrapper, disableGenerateMipMaps = false): void {
@@ -6176,7 +6307,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (this._snapshotRendering.record) {
             this._applyRenderPassChanges(bundleList);
-            renderPass2 = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount); // for snapshot recording mode
+            renderPass2 = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount, this._cacheRenderPipeline.viewCount); // for snapshot recording mode
             bundleList.numDrawCalls++;
         }
 
@@ -6262,11 +6393,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._applyRenderPassChanges(!this.compatibilityMode ? bundleList : null);
             if (!this.compatibilityMode) {
                 this._counters.numBundleCreationNonCompatMode++;
-                renderPass2 = this._device.createRenderBundleEncoder({
+                const bundleDescriptor: GPURenderBundleEncoderDescriptor = {
                     colorFormats: this._cacheRenderPipeline.colorFormats,
                     depthStencilFormat: this._depthTextureFormat,
                     sampleCount: WebGPUTextureHelper.GetSample(this.currentSampleCount),
-                });
+                };
+                if (this._cacheRenderPipeline.viewCount > 1) {
+                    (bundleDescriptor as { viewCount?: number }).viewCount = this._cacheRenderPipeline.viewCount;
+                }
+                renderPass2 = this._device.createRenderBundleEncoder(bundleDescriptor);
             }
         }
 
@@ -6543,7 +6678,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._applyRenderPassChanges(bundleList);
         // as before a full draw: the draws the batcher holds go first
         this._flushRenderPassCommands();
-        const encoder = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount);
+        const encoder = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount, this._cacheRenderPipeline.viewCount);
         bundleList.numDrawCalls++;
 
         encoder.setPipeline(draw.pipeline);

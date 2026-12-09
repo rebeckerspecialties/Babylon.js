@@ -9,6 +9,7 @@ import { RegisterAbstractEngineLoadFile } from "../AbstractEngine/abstractEngine
 import { RegisterEnginesWebGPUExtensionsEngineAlpha } from "./Extensions/engine.alpha.pure";
 import { RegisterEnginesWebGPUExtensionsEngineRenderTarget } from "./Extensions/engine.renderTarget.pure";
 import { RegisterEnginesWebGPUExtensionsEngineRenderTargetTexture } from "./Extensions/engine.renderTargetTexture.pure";
+import { RegisterEngineMultiview } from "../Extensions/engine.multiview.pure";
 
 // --- Full additions ---
 import { RegisterAbstractEngineLoadingScreen } from "../AbstractEngine/abstractEngine.loadingScreen.pure";
@@ -52,6 +53,7 @@ export function RegisterStandardWebGPUEngineExtensions(): void {
     RegisterEnginesWebGPUExtensionsEngineAlpha();
     RegisterEnginesWebGPUExtensionsEngineRenderTarget();
     RegisterEnginesWebGPUExtensionsEngineRenderTargetTexture();
+    RegisterEngineMultiview();
 }
 
 /**

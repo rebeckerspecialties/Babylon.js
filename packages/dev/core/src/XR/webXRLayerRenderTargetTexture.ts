@@ -18,12 +18,25 @@ export class WebXRLayerRenderTargetTexture extends RenderTargetTexture {
     public layerIndex = 0;
 
     /**
+     * Whether this render target renders both stereo views simultaneously via multiview.
+     */
+    public isMultiview = false;
+
+    /**
+     * Gets the number of views rendered by this target (2 when multiview, 1 otherwise).
+     * @returns the view count
+     */
+    public override getViewCount(): number {
+        return this.isMultiview ? 2 : 1;
+    }
+
+    /**
      * @internal
      * @param faceIndex face index to bind to if this is a cubetexture
      * @param layer defines the index of the texture to bind in the array; defaults to {@link layerIndex}
      * @param forceFullscreenViewport overrides the target's viewport policy for an explicit bind
      */
     public override _bindFrameBuffer(faceIndex: number = 0, layer: number = this.layerIndex, forceFullscreenViewport = this.ignoreCameraViewport) {
-        super._bindFrameBuffer(faceIndex, layer, forceFullscreenViewport);
+        super._bindFrameBuffer(faceIndex, this.isMultiview ? 0 : layer, forceFullscreenViewport);
     }
 }

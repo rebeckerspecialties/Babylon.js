@@ -557,6 +557,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     /**
      * @internal
      */
+    /** @internal */
+    public _isMultiMaterial = false;
+
     public _storeEffectOnSubMeshes = false;
 
     /**
@@ -1506,8 +1509,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @returns a boolean specifying if alpha blending is needed for the mesh
      */
     public needAlphaBlendingForMesh(mesh: AbstractMesh): boolean {
-        if (this._hasTransparencyMode) {
-            return this._transparencyModeIsBlend;
+        if (this._transparencyMode != null) {
+            return this._transparencyMode === Material.MATERIAL_ALPHABLEND || this._transparencyMode === Material.MATERIAL_ALPHATESTANDBLEND;
         }
 
         if (mesh.visibility < 1.0) {
@@ -1527,8 +1530,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @deprecated Please use needAlphaTestingForMesh instead
      */
     public needAlphaTesting(): boolean {
-        if (this._hasTransparencyMode) {
-            return this._transparencyModeIsTest;
+        if (this._transparencyMode != null) {
+            return this._transparencyMode === Material.MATERIAL_ALPHATEST || this._transparencyMode === Material.MATERIAL_ALPHATESTANDBLEND;
         }
 
         return false;
@@ -1668,11 +1671,11 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._scene
             .getEngine()
             .setState(
-                this.backFaceCulling,
+                this._backFaceCulling,
                 this.zOffset,
                 false,
                 reverse,
-                this._scene._mirroredCameraPosition ? !this.cullBackFaces : this.cullBackFaces,
+                this._scene._mirroredCameraPosition ? !this._cullBackFaces : this._cullBackFaces,
                 this.stencil,
                 this.zOffsetUnits
             );

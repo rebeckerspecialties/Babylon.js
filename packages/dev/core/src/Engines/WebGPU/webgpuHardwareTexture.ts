@@ -43,10 +43,10 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
 
     // index is the index of the layer for a 2DArrayTexture / 3DTexture, the face index for a cube texture or the layer * 6 + face index for a cube array texture.
     // In single render target case, index is 0.
-    public getMSAATexture(sampleCount: number, index = 0): GPUTexture {
+    public getMSAATexture(sampleCount: number, index = 0, layers = 1): GPUTexture {
         const texture = this._webgpuMSAATexture[index];
         if (!texture) {
-            this._createMSAATexture(sampleCount, index);
+            this._createMSAATexture(sampleCount, index, layers);
         }
         return this._webgpuMSAATexture[index];
     }
@@ -155,7 +155,7 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
         this.reset();
     }
 
-    private _createMSAATexture(samples: number, index: number): void {
+    private _createMSAATexture(samples: number, index: number, layers = 1): void {
         if (!this._webgpuTexture) {
             throw new Error("Cannot create GPU MSAA texture because underlying GPU texture is not created yet.");
         }
@@ -164,6 +164,6 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
             this._webgpuMSAATexture = [];
         }
 
-        this._webgpuMSAATexture[index] = this._engine._textureHelper.createMSAATexture(this._webgpuTexture, this.originalFormat, samples);
+        this._webgpuMSAATexture[index] = this._engine._textureHelper.createMSAATexture(this._webgpuTexture, this.originalFormat, samples, layers);
     }
 }

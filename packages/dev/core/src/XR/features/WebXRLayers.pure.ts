@@ -26,6 +26,7 @@ import { Color4 } from "../../Maths/math.color.pure";
 import { type LensFlareSystem } from "../../LensFlares/lensFlareSystem";
 import { Logger } from "../../Misc/logger";
 import { type Nullable } from "../../types";
+import { RegisterEngineMultiview } from "../../Engines/Extensions/engine.multiview.pure";
 import { type Observer } from "../../Misc/observable.pure";
 import { type Scene } from "../../scene.pure";
 import { TransformNode } from "../../Meshes/transformNode.pure";
@@ -308,8 +309,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 throw new Error("Expected a WebGPU graphics binding for a WebGPU engine.");
             }
             this._xrGPUBinding = binding.binding;
-            // Multiview is not yet supported on the WebGPU XR path; force single-view (two sub-images).
-            this._isMultiviewEnabled = false;
+            this._isMultiviewEnabled = Boolean(this._options.preferMultiviewOnInit && engine.getCaps().multiview);
+            if (this._isMultiviewEnabled) {
+                RegisterEngineMultiview();
+            }
             this._createWebGPUProjectionLayer(webGPUProjectionTextureUsage);
         } else {
             const binding = this._xrSessionManager._getGraphicsBinding();
@@ -714,8 +717,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
         if (this._options.projectionLayerInit?.depthFormat === 0) {
             delete init.depthStencilFormat;
         }
+        if (this._isMultiviewEnabled) {
+            (init as XRGPUProjectionLayerInit & { textureType?: string }).textureType = "texture-array";
+        }
         const projLayer = binding.createProjectionLayer(init);
-        const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
+        const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, this._isMultiviewEnabled, binding, init.depthStencilFormat);
         this._ownedLayers.add(layer);
         this._addXRSessionLayer(layer, !this._projectionLayerInitialized);
         return layer;
