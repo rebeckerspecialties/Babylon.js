@@ -374,11 +374,7 @@ export function CreateScreenshotUsingRenderTarget(
 
     const renderWhenReady = () => {
         _RetryWithInterval(
-            () => {
-                // Prepare materials with the prepass configuration of the screenshot camera, which render targets without a camera inherit too.
-                scene.prePassRenderer?._updateForCamera(camera);
-                return texture.isReadyForRendering() && camera.isReady(true);
-            },
+            () => texture.isReadyForRendering() && camera.isReady(true),
             () => {
                 engine.onEndFrameObservable.addOnce(() => {
                     if (finalWidth === width && finalHeight === height) {
@@ -446,7 +442,6 @@ export function CreateScreenshotUsingRenderTarget(
 
                     engine.getRenderWidth = originalGetRenderWidth;
                     engine.getRenderHeight = originalGetRenderHeight;
-                    scene.prePassRenderer?.update();
 
                     // Trigger a resize event to ensure the intermediate renders have the correct size
                     if (engine.onResizeObservable.hasObservers()) {
@@ -463,7 +458,6 @@ export function CreateScreenshotUsingRenderTarget(
                 engine.skipFrameRender = false;
                 engine.getRenderWidth = originalGetRenderWidth;
                 engine.getRenderHeight = originalGetRenderHeight;
-                scene.prePassRenderer?.update();
                 timeoutErrorCallback?.();
             },
             undefined,
