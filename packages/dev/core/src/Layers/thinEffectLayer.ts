@@ -796,17 +796,16 @@ export class ThinEffectLayer {
 
         const numDraws = this._numInternalDraws();
         const useMultiview = this._isMultiviewCompose();
-        const wrappers = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
-        this._mergeDrawWrapper = wrappers;
+        this._mergeDrawWrapper = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
-            let currentEffect = wrappers[i];
+            let currentEffect = this._mergeDrawWrapper[i];
             if (!currentEffect) {
                 const effect = useMultiview ? this._createMultiviewMergeEffect() : this._createMergeEffect();
                 if (!effect) {
                     return false;
                 }
-                currentEffect = wrappers[i] = new DrawWrapper(this._engine);
+                currentEffect = this._mergeDrawWrapper[i] = new DrawWrapper(this._engine);
                 currentEffect.setEffect(effect);
             }
             isReady = currentEffect.effect!.isReady() && isReady;
@@ -850,11 +849,10 @@ export class ThinEffectLayer {
         this.onBeforeComposeObservable.notifyObservers(this);
 
         const previousAlphaMode = engine.getAlphaMode();
-        const wrappers = this._isMultiviewCompose() ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
-        this._mergeDrawWrapper = wrappers;
+        this._mergeDrawWrapper = this._isMultiviewCompose() ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
-            const currentEffect = wrappers[i];
+            const currentEffect = this._mergeDrawWrapper[i];
             if (!currentEffect || !currentEffect.effect) {
                 continue;
             }
