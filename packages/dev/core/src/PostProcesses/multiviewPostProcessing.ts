@@ -263,7 +263,7 @@ export class MultiviewPostProcessing {
                     sceneTarget._attachments = attachmentIndices;
                     sceneTarget._defaultAttachments = attachmentIndices;
                     if (outputWebGPUDepthStencil) {
-                        sceneTarget.setDepthStencilTexture(outputWebGPUDepthStencil);
+                        sceneTarget.setDepthStencilTexture(outputWebGPUDepthStencil, false);
                     } else {
                         sceneTarget.createDepthStencilTexture(0, false, true, samples, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, `${camera.name} (multiview depth)`);
                     }
@@ -290,7 +290,10 @@ export class MultiviewPostProcessing {
                 this._borrowedDepthStencilArray = outputDepthStencil;
             }
         } else if (isWebGPU && outputWebGPUDepthStencil) {
-            this._sceneTarget!.setDepthStencilTexture(outputWebGPUDepthStencil);
+            // Borrowed from the WebXR projection layer swap chain: never dispose it when re-binding across frames.
+            if (this._sceneTarget!._depthStencilTexture !== outputWebGPUDepthStencil) {
+                this._sceneTarget!.setDepthStencilTexture(outputWebGPUDepthStencil, false);
+            }
             this._borrowedWebGPUDepthStencil = outputWebGPUDepthStencil;
         } else if (outputDepthStencil) {
             // the output of a WebXR session can change in every frame (a swap chain)
