@@ -97,7 +97,7 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * @returns the created (but not yet registered) render target texture
      */
     protected override _createRenderTargetTextureShell(width: number, height: number, multiview: boolean, options?: RenderTargetTextureOptions): RenderTargetTexture {
-        const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", { width, height }, this._scene, options);
+        const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", multiview ? { width, height, layers: 2 } : { width, height }, this._scene, options);
         renderTargetTexture.isMultiview = multiview;
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;
         // the XR compositor reads it, not a material
