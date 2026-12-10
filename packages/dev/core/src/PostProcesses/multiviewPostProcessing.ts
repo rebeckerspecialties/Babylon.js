@@ -207,13 +207,23 @@ export class MultiviewPostProcessing {
                 key += `${texture.type},${texture.format},${texture._useSRGBBuffer};`;
             }
         } else {
+            const ppOptions = firstPostProcess._options;
+            if (typeof ppOptions === "number" && ppOptions > 0) {
+                width = Math.max(1, Math.floor(output.width * ppOptions));
+                height = Math.max(1, Math.floor(output.height * ppOptions));
+            } else if (ppOptions && typeof ppOptions === "object" && ppOptions.width && ppOptions.height) {
+                width = Math.max(1, Math.floor(ppOptions.width));
+                height = Math.max(1, Math.floor(ppOptions.height));
+            }
             key = `${firstPostProcess._textureType},${firstPostProcess._textureFormat},false;`;
         }
-        // The multisampling of the output, which the views would have without post-processes, or more when the prepass asks for it. The
-        // textures of the prepass get the output's too: on Quest (Adreno, OCULUS_multiview), drawing the scene into the prepass's texture
-        // arrays without multisampling makes the context lost, with a multisampled output.
-        const samples = prePassTarget ? Math.max(prePassTarget.samples, output.samples) : output.samples;
+        // The multisampling of the output, which the views would have without post-processes, or more when the prepass or first
+        // post-process asks for it. On WebGPU, multisampled 2-layer arrays require the `multisample-array` feature. On Quest WebGL
+        // (Adreno, OCULUS_multiview), drawing the scene into the prepass's texture arrays without multisampling makes the context lost.
         const isWebGPU = engine.isWebGPU;
+        const requestedSamples = prePassTarget ? Math.max(prePassTarget.samples, output.samples) : Math.max(firstPostProcess.samples, output.samples);
+        const caps = engine.getCaps();
+        const samples = isWebGPU ? (caps.multiviewMSAA ? Math.min(requestedSamples, caps.maxMSAASamples || 1) : 1) : requestedSamples;
         // The depth of the views goes to the output of the camera, as without post-processes (the compositor of a WebXR session can use it),
         // when it is rendered with the output's multisampling: the depth of a WebXR layer is attached with it (OCULUS_multiview), and a
         // multiview framebuffer attaching it without it makes the context lost on Quest
@@ -224,7 +234,7 @@ export class MultiviewPostProcessing {
               : null;
         const outputWebGPUDepthStencil =
             isWebGPU && output.width === width && output.height === height && samples === output.samples ? (output._depthStencilTexture ?? null) : null;
-        key = `${width}x${height};${isWebGPU ? !outputWebGPUDepthStencil : !outputDepthStencil};${key}`;
+        key = `${width}x${height};${samples};${isWebGPU ? !outputWebGPUDepthStencil : !outputDepthStencil};${key}`;
 
         if (key !== this._sceneTargetKey) {
             this._releaseTargets();
@@ -265,7 +275,10 @@ export class MultiviewPostProcessing {
                     if (outputWebGPUDepthStencil) {
                         sceneTarget.setDepthStencilTexture(outputWebGPUDepthStencil, false);
                     } else {
-                        sceneTarget.createDepthStencilTexture(0, false, true, samples, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, `${camera.name} (multiview depth)`);
+                        // Keep the underlying depth texture at 1 sample (depth24plus-stencil8) so WebGPUEngine allocates
+                        // a 2-layer multisampled depth attachment on demand via getMSAATexture without attempting single-layer
+                        // R32Float depth resolve.
+                        sceneTarget.createDepthStencilTexture(0, false, true, 1, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, `${camera.name} (multiview depth)`);
                     }
                 } else {
                     sceneTarget = (engine as unknown as {

@@ -1510,9 +1510,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const baseRequiredFeatures =
                 deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
             const hasViewInstancing = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing);
-            const requiredFeatures = hasViewInstancing
-                ? Array.from(new Set([...(baseRequiredFeatures ?? []), WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName]))
-                : baseRequiredFeatures;
+            const hasMultisampleArray = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.MultisampleArray);
+            const autoFeatures: GPUFeatureName[] = [];
+            if (hasViewInstancing) {
+                autoFeatures.push(WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName);
+            }
+            if (hasMultisampleArray) {
+                autoFeatures.push(WebGPUConstants.FeatureName.MultisampleArray as GPUFeatureName);
+            }
+            const requiredFeatures =
+                autoFeatures.length > 0 ? Array.from(new Set([...(baseRequiredFeatures ?? []), ...autoFeatures])) : baseRequiredFeatures;
 
             if (requiredFeatures) {
                 const requestedExtensions = requiredFeatures;
@@ -2350,6 +2357,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             supportOcclusionQuery: typeof BigUint64Array !== "undefined",
             canUseTimestampForTimerQuery: true,
             multiview: (this._deviceEnabledExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing),
+            multiviewMSAA: (this._deviceEnabledExtensions as string[]).includes(WebGPUConstants.FeatureName.MultisampleArray),
             oculusMultiview: false,
             parallelShaderCompile: undefined,
             blendMinMax: true,
@@ -5457,8 +5465,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (useMSAA) {
             const gpuMSAATexture = gpuDepthStencilWrapper?.getMSAATexture(sampleCount, 0, isMultiview ? viewCount : 1);
+            const baseDepthDesc = this._rttRenderPassWrapper.depthAttachmentViewDescriptor!;
+            const msaaDepthDesc = !isMultiview && baseDepthDesc.baseArrayLayer ? { ...baseDepthDesc, baseArrayLayer: 0 } : baseDepthDesc;
 
-            depthStencilView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.depthAttachmentViewDescriptor!) : undefined;
+            depthStencilView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, msaaDepthDesc) : undefined;
             format = gpuMSAATexture?.format;
         }
 
@@ -5564,10 +5574,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 const layerIndex = depthSlice ?? this._rttRenderPassWrapper.colorAttachmentViewDescriptor!.baseArrayLayer;
 
                 const gpuMSAATexture = useMSAA ? gpuWrapper.getMSAATexture(sampleCount, isMultiview ? 0 : layerIndex, isMultiview ? viewCount : 1) : undefined;
-                const colorTextureView = this._cacheTextureViews.getView(gpuTexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!);
-                const colorMSAATextureView = gpuMSAATexture
-                    ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!)
-                    : undefined;
+                const baseColorDesc = this._rttRenderPassWrapper.colorAttachmentViewDescriptor!;
+                const msaaColorDesc = !isMultiview && baseColorDesc.baseArrayLayer ? { ...baseColorDesc, baseArrayLayer: 0 } : baseColorDesc;
+                const colorTextureView = this._cacheTextureViews.getView(gpuTexture, baseColorDesc);
+                const colorMSAATextureView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, msaaColorDesc) : undefined;
                 const isRtInteger = IsIntegerTextureFormat(internalTexture.format);
                 const isRtUnsignedInteger = IsUnsignedIntegerTextureType(internalTexture.type);
 
