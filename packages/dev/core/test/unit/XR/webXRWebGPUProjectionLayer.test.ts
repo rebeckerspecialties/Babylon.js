@@ -455,5 +455,44 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(registry.length).toBe(1);
             expect(registry[0]).toBe(second);
         });
+
+        it("honors antialiasing on single-view and multiview WebGPU projection layers according to multiviewMSAA capability", () => {
+            (engine as any)._mainPassSampleCount = 4;
+            (engine as any)._caps.maxMSAASamples = 4;
+
+            // Single-view projection layer with antialias enabled gets 4x MSAA even without multiviewMSAA
+            (engine as any)._caps.multiviewMSAA = false;
+            const singleBinding: any = { getViewSubImage: vi.fn(() => createSubImage(512, 512)) };
+            const singleWrapper = new WebXRWebGPUProjectionLayerWrapper({ textureWidth: 512, textureHeight: 512 } as any, false, singleBinding, "depth24plus-stencil8");
+            const singleProvider = singleWrapper.createRenderTargetTextureProvider({ scene } as unknown as WebXRSessionManager);
+            const singleRtt = singleProvider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            expect(singleRtt.samples).toBe(4);
+            expect(singleRtt.renderTarget!.samples).toBe(4);
+
+            // Multiview projection layer falls back cleanly to 1x when multiviewMSAA is unsupported
+            const mvNoCapBinding: any = { getViewSubImage: vi.fn(() => createSubImage(512, 512)) };
+            const mvNoCapWrapper = new WebXRWebGPUProjectionLayerWrapper({ textureWidth: 512, textureHeight: 512 } as any, true, mvNoCapBinding, "depth24plus-stencil8");
+            const mvNoCapProvider = mvNoCapWrapper.createRenderTargetTextureProvider({ scene } as unknown as WebXRSessionManager);
+            const mvNoCapRtt = mvNoCapProvider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            expect(mvNoCapRtt.samples).toBe(1);
+            expect(mvNoCapRtt.renderTarget!.samples).toBe(1);
+
+            // Multiview projection layer enables 4x MSAA when multiviewMSAA is supported
+            (engine as any)._caps.multiviewMSAA = true;
+            const mvCapBinding: any = { getViewSubImage: vi.fn(() => createSubImage(512, 512)) };
+            const mvCapWrapper = new WebXRWebGPUProjectionLayerWrapper({ textureWidth: 512, textureHeight: 512 } as any, true, mvCapBinding, "depth24plus-stencil8");
+            const mvCapProvider = mvCapWrapper.createRenderTargetTextureProvider({ scene } as unknown as WebXRSessionManager);
+            const mvCapRtt = mvCapProvider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            expect(mvCapRtt.samples).toBe(4);
+            expect(mvCapRtt.renderTarget!.samples).toBe(4);
+
+            // Antialias disabled stays 1x even when multiviewMSAA is available
+            (engine as any)._mainPassSampleCount = 1;
+            const mvNoAaBinding: any = { getViewSubImage: vi.fn(() => createSubImage(512, 512)) };
+            const mvNoAaWrapper = new WebXRWebGPUProjectionLayerWrapper({ textureWidth: 512, textureHeight: 512 } as any, true, mvNoAaBinding, "depth24plus-stencil8");
+            const mvNoAaProvider = mvNoAaWrapper.createRenderTargetTextureProvider({ scene } as unknown as WebXRSessionManager);
+            const mvNoAaRtt = mvNoAaProvider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            expect(mvNoAaRtt.samples).toBe(1);
+        });
     });
 });

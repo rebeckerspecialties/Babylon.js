@@ -121,6 +121,31 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * @param existingObjectRenderer caller-owned per-eye context, if draws were prepared before presentation
      * @returns the created render target texture
      */
+    private _resolveProjectionSampleCount(colorTexture: GPUTexture, multiview: boolean): number {
+        if (this.layerWrapper.layerType !== "XRProjectionLayer" || (colorTexture.sampleCount ?? 1) > 1) {
+            return 1;
+        }
+        const caps = this._engine.getCaps();
+        const maxSamples = caps.maxMSAASamples || 1;
+        if (maxSamples <= 1) {
+            return 1;
+        }
+        const webgpuEngine = this._webgpuEngine as unknown as { _mainPassSampleCount?: number; getCreationOptions?: () => { antialias?: boolean } };
+        const desiredSamples =
+            typeof webgpuEngine._mainPassSampleCount === "number"
+                ? webgpuEngine._mainPassSampleCount
+                : webgpuEngine.getCreationOptions?.()?.antialias
+                  ? maxSamples
+                  : 1;
+        if (desiredSamples <= 1) {
+            return 1;
+        }
+        if (multiview && !caps.multiviewMSAA) {
+            return 1;
+        }
+        return Math.min(desiredSamples, maxSamples);
+    }
+
     protected _createRenderTargetTextureFromGPUTextures(
         width: number,
         height: number,
@@ -132,7 +157,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     ): WebXRLayerRenderTargetTexture {
         const color = this._wrapColorTexture(colorTexture, multiview);
         const depth = depthStencilTexture && depthStencilFormat ? this._wrapDepthTexture(depthStencilTexture, depthStencilFormat, multiview) : null;
-        const options = { existingObjectRenderer, colorAttachment: color, generateDepthBuffer: !depth };
+        const samples = this._resolveProjectionSampleCount(colorTexture, multiview);
+        const options: RenderTargetTextureOptions = { existingObjectRenderer, colorAttachment: color, generateDepthBuffer: !depth, samples };
         const renderTargetTexture = this._createRenderTargetTextureInternal(width, height, color, depth, multiview, options) as WebXRLayerRenderTargetTexture;
         this._attachPerEyeClearObserver(renderTargetTexture);
         return renderTargetTexture;
