@@ -1195,4 +1195,115 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(postProcessing._sceneTarget).toBeNull();
         });
     });
+
+    describe("supersampling, WebGPU multiview MSAA, and XR G-buffer sizing", () => {
+        it("honors firstPostProcess supersampling ratio and WebGPU multiviewMSAA capability", async () => {
+            (engine as any)._isWebGPU = true;
+            Object.defineProperty(engine, "isWebGPU", { value: true, configurable: true });
+            (engine as any)._caps.multiview = true;
+            (engine as any)._caps.multiviewMSAA = true;
+            (engine as any)._caps.maxMSAASamples = 4;
+            (engine as any)._copyMultiviewLayer = vi.fn();
+
+            const head = createHead();
+            const pass = new PassPostProcess("pass", 1.25, head);
+            pass.samples = 4;
+            addEyes(head);
+            const output = renderMultiview(head, 100);
+            output.renderTarget!._samples = 1;
+            await render();
+
+            const postProcessing = head._multiviewPostProcessing as any;
+            expect(postProcessing._sceneTarget.width).toBe(125);
+            expect(postProcessing._sceneTarget.height).toBe(125);
+            expect(postProcessing._sceneTarget.samples).toBe(4);
+        });
+
+        it("clamps WebGPU multiview MSAA to 1x when multiviewMSAA is unavailable while preserving 1.25x supersampling", async () => {
+            (engine as any)._isWebGPU = true;
+            Object.defineProperty(engine, "isWebGPU", { value: true, configurable: true });
+            (engine as any)._caps.multiview = true;
+            (engine as any)._caps.multiviewMSAA = false;
+            (engine as any)._caps.maxMSAASamples = 4;
+            (engine as any)._copyMultiviewLayer = vi.fn();
+
+            const head = createHead();
+            const pass = new PassPostProcess("pass", 1.25, head);
+            pass.samples = 4;
+            addEyes(head);
+            const output = renderMultiview(head, 100);
+            output.renderTarget!._samples = 1;
+            await render();
+
+            const postProcessing = head._multiviewPostProcessing as any;
+            expect(postProcessing._sceneTarget.width).toBe(125);
+            expect(postProcessing._sceneTarget.height).toBe(125);
+            expect(postProcessing._sceneTarget.samples).toBe(1);
+        });
+
+        it("rebuilds the multiview scene target when firstPostProcess sample count changes", async () => {
+            (engine as any)._isWebGPU = true;
+            Object.defineProperty(engine, "isWebGPU", { value: true, configurable: true });
+            (engine as any)._caps.multiview = true;
+            (engine as any)._caps.multiviewMSAA = true;
+            (engine as any)._caps.maxMSAASamples = 4;
+            (engine as any)._copyMultiviewLayer = vi.fn();
+
+            const head = createHead();
+            const pass = new PassPostProcess("pass", 1.0, head);
+            pass.samples = 1;
+            addEyes(head);
+            const output = renderMultiview(head, 64);
+            output.renderTarget!._samples = 1;
+            await render();
+
+            const postProcessing = head._multiviewPostProcessing as any;
+            const firstTarget = postProcessing._sceneTarget;
+            expect(firstTarget.samples).toBe(1);
+
+            pass.samples = 4;
+            scene.render();
+            const secondTarget = postProcessing._sceneTarget;
+            expect(secondTarget).not.toBe(firstTarget);
+            expect(secondTarget.samples).toBe(4);
+        });
+
+        it("sizes GeometryBufferRenderer from active XR camera outputRenderTarget instead of offscreen canvas", () => {
+            engine.getCaps().maxDrawBuffers = 8;
+            engine.getCaps().drawBuffersExtension = true;
+            vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+            vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+                const target = new RenderTargetWrapper(true, false, size, engine);
+                target.setTextures(
+                    Array.from({ length: options.textureCount! + (options.generateDepthTexture ? 1 : 0) }, () => {
+                        const texture = new InternalTexture(engine, InternalTextureSource.MultiRenderTarget);
+                        texture.width = target.width;
+                        texture.height = target.height;
+                        return texture;
+                    })
+                );
+                return target;
+            });
+
+            const head = createHead();
+            const [leftEye] = addEyes(head);
+            renderMultiview(head, 200);
+
+            // Multiview XR: parent camera holds outputRenderTarget (200x200), canvas is 128x128
+            const gbrMultiview = scene.enableGeometryBufferRenderer(0.5);
+            expect(gbrMultiview).not.toBeNull();
+            expect(gbrMultiview!.getGBuffer().getRenderWidth()).toBe(100);
+            expect(gbrMultiview!.getGBuffer().getRenderHeight()).toBe(100);
+            scene.disableGeometryBufferRenderer();
+
+            // 2-pass stereo XR: parent has null outputRenderTarget, rig camera holds outputRenderTarget (240x240)
+            head.outputRenderTarget = null;
+            leftEye.outputRenderTarget = new RenderTargetTexture("eyeOut", { width: 240, height: 240 }, scene);
+            const gbrRig = scene.enableGeometryBufferRenderer(0.5);
+            expect(gbrRig).not.toBeNull();
+            expect(gbrRig!.getGBuffer().getRenderWidth()).toBe(120);
+            expect(gbrRig!.getGBuffer().getRenderHeight()).toBe(120);
+            scene.disableGeometryBufferRenderer();
+        });
+    });
 });
