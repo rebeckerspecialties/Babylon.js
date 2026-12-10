@@ -5644,17 +5644,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return false;
         }
 
+        if (camera.cameraRigMode !== Constants.RIG_MODE_CUSTOM || camera._multiviewTexture || !this._engine._currentFrameBufferIsDefaultFrameBuffer()) {
+            return false;
+        }
+
+        if (camera._renderingMultiview && camera.outputRenderTarget?.renderTarget) {
+            return true;
+        }
+
         const eyes = camera.rigCameras;
-        return (
-            camera.cameraRigMode === Constants.RIG_MODE_CUSTOM &&
-            !camera.outputRenderTarget &&
-            !camera._multiviewTexture &&
-            eyes.length === 2 &&
-            eyes[0] !== eyes[1] &&
-            !!eyes[0].outputRenderTarget?.renderTarget &&
-            !!eyes[1].outputRenderTarget?.renderTarget &&
-            this._engine._currentFrameBufferIsDefaultFrameBuffer()
-        );
+        return !camera.outputRenderTarget && eyes.length === 2 && eyes[0] !== eyes[1] && !!eyes[0].outputRenderTarget?.renderTarget && !!eyes[1].outputRenderTarget?.renderTarget;
     }
 
     /** @internal */
@@ -6629,7 +6628,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // we assume the framebuffer currently bound is the right one
         if (camera && camera._multiviewTexture) {
             // no clearing
-        } else if (camera && effectiveOutput && !camera._renderingMultiview) {
+        } else if (
+            camera &&
+            effectiveOutput &&
+            (!camera._renderingMultiview || (!this._engine._currentFrameBufferIsDefaultFrameBuffer() && effectiveOutput.onClearObservable.hasObservers()))
+        ) {
             const rtt = effectiveOutput;
             if (rtt.onClearObservable.hasObservers()) {
                 rtt.onClearObservable.notifyObservers(this._engine, -1, this);

@@ -323,6 +323,61 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(clearSpy).toHaveBeenCalledWith(new Color4(0, 0, 0, 0), true, true, true);
         });
 
+        it("clears immersive AR multiview targets to transparent through Scene._clearFrameBuffer when scene.autoClear is disabled", () => {
+            const provider = createProvider(createSubImage(512, 512), "immersive-ar");
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            scene.autoClear = false;
+
+            const xrCamera = new FreeCamera("xr", Vector3.Zero(), scene);
+            xrCamera.outputRenderTarget = rtt;
+            (xrCamera as any)._renderingMultiview = true;
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            // When the default framebuffer is still bound (Scene.render parent clear), the multiview
+            // RTT's clear observer must NOT run prematurely against the default framebuffer.
+            vi.spyOn(engine, "_currentFrameBufferIsDefaultFrameBuffer").mockReturnValue(true);
+            (scene as any)._clearFrameBuffer(xrCamera);
+            expect(clearSpy).not.toHaveBeenCalledWith(new Color4(0, 0, 0, 0), true, true, true);
+
+            // Once the multiview target (or MultiviewPostProcessing's _sceneTarget) is bound,
+            // _clearFrameBuffer must fire onClearObservable so immersive AR clears color to transparent.
+            clearSpy.mockClear();
+            vi.spyOn(engine, "_currentFrameBufferIsDefaultFrameBuffer").mockReturnValue(false);
+            (scene as any)._clearFrameBuffer(xrCamera);
+            expect(clearSpy).toHaveBeenCalledWith(new Color4(0, 0, 0, 0), true, true, true);
+
+            // Second scene in the same engine frame (e.g. UtilityLayerRenderer) preserves color.
+            clearSpy.mockClear();
+            const utilityScene = new Scene(engine);
+            utilityScene.autoClear = false;
+            utilityScene.autoClearDepthAndStencil = true;
+            (utilityScene as any)._clearFrameBuffer(xrCamera);
+            expect(clearSpy).toHaveBeenCalledWith(new Color4(0, 0, 0, 0), false, true, true);
+            utilityScene.dispose();
+        });
+
+        it("allows _canSkipParentClear for WebGPU multiview XR cameras when skipUnusedParentFramebufferClear is enabled", () => {
+            const provider = createProvider(createSubImage(512, 512), "immersive-vr");
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            const xrCamera = new FreeCamera("xr", Vector3.Zero(), scene);
+            xrCamera.cameraRigMode = Constants.RIG_MODE_CUSTOM;
+            xrCamera.outputRenderTarget = rtt;
+            (xrCamera as any)._renderingMultiview = true;
+            xrCamera.skipUnusedParentFramebufferClear = true;
+
+            vi.spyOn(engine, "_currentFrameBufferIsDefaultFrameBuffer").mockReturnValue(true);
+            const origIsWebGPU = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(engine), "isWebGPU");
+            Object.defineProperty(engine, "isWebGPU", { value: true, configurable: true });
+            try {
+                expect((scene as any)._canSkipParentClear(xrCamera)).toBe(true);
+                xrCamera.skipUnusedParentFramebufferClear = false;
+                expect((scene as any)._canSkipParentClear(xrCamera)).toBe(false);
+            } finally {
+                if (origIsWebGPU) Object.defineProperty(engine, "isWebGPU", origIsWebGPU);
+                else delete (engine as any).isWebGPU;
+            }
+        });
+
         it("the per-eye clear observer clears color only once per engine frame", () => {
             const provider = createProvider(createSubImage(512, 512));
             const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);

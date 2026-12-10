@@ -429,13 +429,19 @@ export class MultiviewPostProcessing {
         // both eyes into the output of the camera, in its viewport
         const effectRenderer = this._effectRenderer!;
         const eyesOutput = this._eyesOutput!;
+        const previousAlphaMode = engine.getAlphaMode();
         effectRenderer.saveStates();
-        engine.bindMultiviewFramebuffer(output);
-        engine.setViewport(camera.viewport);
-        effectRenderer.applyEffectWrapper(eyesOutput);
-        eyesOutput.effect._bindTexture("eyesSampler", eyeOutputs.texture);
-        effectRenderer.draw();
-        effectRenderer.restoreStates();
+        try {
+            engine.setAlphaMode(Constants.ALPHA_DISABLE);
+            engine.bindMultiviewFramebuffer(output);
+            engine.setViewport(camera.viewport);
+            effectRenderer.applyEffectWrapper(eyesOutput);
+            eyesOutput.effect._bindTexture("eyesSampler", eyeOutputs.texture);
+            effectRenderer.draw();
+        } finally {
+            engine.setAlphaMode(previousAlphaMode);
+            effectRenderer.restoreStates();
+        }
     }
 
     // The texture array the post-processes of each eye end in: the size of the output, 8 bits (half float for an sRGB output, which the last
