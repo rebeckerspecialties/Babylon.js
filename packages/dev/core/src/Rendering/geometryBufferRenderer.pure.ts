@@ -1489,10 +1489,12 @@ export class GeometryBufferRenderer {
         // clears the geometry buffer
         this._scene._observersDrawingIntoCameraTarget.set(onClearObserver, () => false);
 
+        this._multiRenderTarget.onBeforeBindObservable.add(() => {
+            this._syncRenderTargetDimensions();
+        });
+
         this._resizeObserver = engine.onResizeObservable.add(() => {
-            if (this._multiRenderTarget) {
-                this._multiRenderTarget.resize(this._getRenderTargetDimensions());
-            }
+            this._syncRenderTargetDimensions();
         });
 
         // Custom render function
@@ -1908,6 +1910,17 @@ export class GeometryBufferRenderer {
         };
     }
 
+    private _syncRenderTargetDimensions(): void {
+        if (!this._multiRenderTarget || !this._multiRenderTarget.renderTarget || this._linkedWithPrePass || typeof this._ratioOrDimensions === "object") {
+            return;
+        }
+
+        const dimensions = this._getRenderTargetDimensions();
+        if (this._multiRenderTarget.getRenderWidth() !== dimensions.width || this._multiRenderTarget.getRenderHeight() !== dimensions.height) {
+            this._multiRenderTarget.resize(dimensions);
+        }
+    }
+
     private _getRenderTargetDimensions(): { width: number; height: number } {
         if (typeof this._ratioOrDimensions === "object") {
             return {
@@ -1919,8 +1932,8 @@ export class GeometryBufferRenderer {
         const engine = this._scene.getEngine();
         const activeCamera = this._scene.activeCamera;
         const outputTarget = activeCamera?.outputRenderTarget ?? activeCamera?.rigCameras?.[0]?.outputRenderTarget;
-        const baseWidth = outputTarget ? outputTarget.getRenderWidth() : engine.getRenderWidth();
-        const baseHeight = outputTarget ? outputTarget.getRenderHeight() : engine.getRenderHeight();
+        const baseWidth = outputTarget ? outputTarget.getRenderWidth() : engine.getRenderWidth(true);
+        const baseHeight = outputTarget ? outputTarget.getRenderHeight() : engine.getRenderHeight(true);
         return {
             width: Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions)),
             height: Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions)),
