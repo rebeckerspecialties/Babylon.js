@@ -182,7 +182,8 @@ export class MultiviewPostProcessing {
         const engine = scene.getEngine() as Engine;
         // the prepass is set up for the frame (scene.prePass)
         scene.prePassRenderer?.update();
-        if (!this._getLayerPostProcess(engine).isReady() || !this._getEyesOutput(engine).isReady()) {
+        const directToOutput = engine.isWebGPU && !!output.texture?.is2DArray && !output.texture._useSRGBBuffer;
+        if (!this._getLayerPostProcess(engine).isReady() || (!directToOutput && !this._getEyesOutput(engine).isReady())) {
             // until it can read the views of the eyes, the eyes render without post-processes
             return false;
         }
@@ -377,7 +378,8 @@ export class MultiviewPostProcessing {
         const engine = scene.getEngine() as Engine;
         const manager = scene.postProcessManager;
         const output = camera.outputRenderTarget!.renderTarget!;
-        const eyeOutputs = this._getEyeOutputs(engine, output);
+        const directToOutput = engine.isWebGPU && !!output.texture?.is2DArray && !output.texture._useSRGBBuffer;
+        const eyeOutputs = directToOutput ? output : this._getEyeOutputs(engine, output);
         const eyes = camera._rigCameras;
         // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
         const eyeTargetTextures = scene._eyeTargetTextures;
@@ -388,11 +390,26 @@ export class MultiviewPostProcessing {
         if (prePassTarget) {
             prePassTarget.disableAutomaticMSAAResolve = true;
         }
+        const savedOutputSamples = output._samples;
+        const savedOutputMultiview = output.texture?.isMultiview ?? false;
+        if (directToOutput) {
+            // The scene already rendered with MSAA into _sceneTarget; per-eye post-process final output writes
+            // directly into each slice of the WebGPU 2D-array XR layer without redundant MSAA attachments or blit.
+            output._samples = 1;
+            output.texture!.isMultiview = false;
+        }
 
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
                 const eyeCamera = eyes[eye];
                 const postProcesses = this._getEyePostProcesses(eyeCamera);
+                const firstPostProcess = !prePassRenderer && postProcesses.length > 0 ? postProcesses[0] : null;
+                const savedFirstSamples = firstPostProcess ? firstPostProcess._samples : 1;
+                if (firstPostProcess && savedFirstSamples > 1) {
+                    // _sceneTarget already rendered and resolved MSAA for both eyes; avoid allocating a second
+                    // multisampled inputTexture just to hold the already-resolved eye slice.
+                    firstPostProcess._samples = 1;
+                }
                 // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
                 scene._activeCamera = eyeCamera;
                 scene.updateTransformMatrix();
@@ -404,31 +421,59 @@ export class MultiviewPostProcessing {
                 // the layer of the eye is presented only if every pass of the eye wrote its output in this frame: a post-process whose shader
                 // compiles (an effect enabled while the session runs, for e.g.) skips its draw, which would present the cleared or stale layer
                 let written: boolean;
-                if (prePassRenderer) {
-                    // The prepass of the eye, then the post-processes of the prepass (its composition), with a destination of the eye: the
-                    // input of the first post-process of the eye, or the layer of the eye when it has none (the eyes can have different
-                    // chains, and the camera none). Without destination of the eye they would write the canvas.
-                    engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
-                    written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye);
-                } else {
-                    written = manager._prepareFrame(output.texture, postProcesses);
-                    if (written) {
-                        // the input of the first post-process is bound: it receives the view of the eye
+                try {
+                    if (prePassRenderer) {
+                        // The prepass of the eye, then the post-processes of the prepass (its composition), with a destination of the eye: the
+                        // input of the first post-process of the eye, or the layer of the eye when it has none (the eyes can have different
+                        // chains, and the camera none). Without destination of the eye they would write the canvas.
+                        engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
+                        written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye);
+                    } else {
+                        written = manager._prepareFrame(output.texture, postProcesses);
+                        if (written) {
+                            const firstInput = firstPostProcess?.inputTexture;
+                            const sceneColor = this._sceneColors[0];
+                            if (
+                                engine.isWebGPU &&
+                                firstInput?.texture &&
+                                sceneColor?.texture &&
+                                firstInput.width === sceneColor.width &&
+                                firstInput.height === sceneColor.height &&
+                                firstInput.texture.format === sceneColor.texture.format &&
+                                firstInput.texture.type === sceneColor.texture.type &&
+                                typeof (engine as any)._copyMultiviewLayer === "function"
+                            ) {
+                                // Fast GPU texture copy of the resolved eye slice instead of a fullscreen shader pass.
+                                engine._copyMultiviewLayer([sceneColor], eye, [firstInput.texture]);
+                                engine.unBindFramebuffer(firstInput, true);
+                            } else {
+                                // the input of the first post-process is bound: it receives the view of the eye
+                                this._layer = eye;
+                                manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
+                            }
+                        }
+                    }
+                    if (postProcesses.length > 0 || !prePassRenderer) {
+                        written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
+                    }
+                    if (!written) {
+                        // the view of the eye without its post-processes (the color the scene rendered), until they all run
+                        engine.bindFramebuffer(eyeOutputs, 0, undefined, undefined, false, 0, eye);
                         this._layer = eye;
                         manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                     }
-                }
-                if (postProcesses.length > 0 || !prePassRenderer) {
-                    written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
-                }
-                if (!written) {
-                    // the view of the eye without its post-processes (the color the scene rendered), until they all run
-                    engine.bindFramebuffer(eyeOutputs, 0, undefined, undefined, false, 0, eye);
-                    this._layer = eye;
-                    manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
+                } finally {
+                    if (firstPostProcess && savedFirstSamples > 1) {
+                        firstPostProcess._samples = savedFirstSamples;
+                    }
                 }
             }
         } finally {
+            if (directToOutput) {
+                output._samples = savedOutputSamples;
+                output.texture!.isMultiview = savedOutputMultiview;
+                engine.unBindFramebuffer(output, true);
+            }
             if (prePassTarget) {
                 prePassTarget.disableAutomaticMSAAResolve = !prePassAutomaticResolve;
             }
@@ -437,6 +482,10 @@ export class MultiviewPostProcessing {
             }
             scene._activeCamera = camera;
             scene.updateTransformMatrix();
+        }
+
+        if (directToOutput) {
+            return;
         }
 
         // both eyes into the output of the camera, in its viewport

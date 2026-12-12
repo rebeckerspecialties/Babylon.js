@@ -431,6 +431,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * camera may clear it after the camera's render targets have rendered
      */
     public _usedOnlyAsCameraOutput = false;
+    /** @internal When >= 0 and < 6 on a cubemap RTT, render only that single face per render() call. */
+    public _singleCubeFaceIndex = -1;
     /**
      * Skip the initial clear of the rtt at the beginning of the frame render loop
      */
@@ -1291,10 +1293,22 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 scene.resetCachedMaterial();
             }
         } else if (this.isCube && !this.isMulti) {
-            for (let face = 0; face < 6; face++) {
+            if (this._singleCubeFaceIndex >= 0 && this._singleCubeFaceIndex < 6) {
                 scene.incrementRenderId();
-                this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                this._renderToTarget(this._singleCubeFaceIndex, useCameraPostProcess, dumpForDebug);
                 scene.resetCachedMaterial();
+                if (this._renderTarget?.texture?.generateMipMaps && this._singleCubeFaceIndex === 5) {
+                    engine.generateMipmaps(this._renderTarget.texture);
+                }
+            } else {
+                for (let face = 0; face < 6; face++) {
+                    scene.incrementRenderId();
+                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                    scene.resetCachedMaterial();
+                }
+                if (this._renderTarget?.texture?.generateMipMaps) {
+                    engine.generateMipmaps(this._renderTarget.texture);
+                }
             }
         } else {
             scene.incrementRenderId();
