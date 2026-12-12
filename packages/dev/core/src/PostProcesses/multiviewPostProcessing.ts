@@ -399,16 +399,32 @@ export class MultiviewPostProcessing {
             output.texture!.isMultiview = false;
         }
 
+        if (engine.isWebGPU && this._sceneTarget && this._sceneTarget.samples > 1) {
+            // End the multiview scene pass now and discard its private MSAA color and depth attachments
+            // (resolved color is already in _sceneColors[0], avoiding costly tile-buffer writes on mobile GPUs).
+            engine.unBindFramebuffer(this._sceneTarget, true);
+            const renderEncoder = (engine as unknown as { _renderEncoder?: { _discardResolvedMSAA?: (c: unknown, d: unknown, r: unknown) => boolean } })._renderEncoder;
+            if (typeof renderEncoder?._discardResolvedMSAA === "function") {
+                const colorHw = this._sceneTarget.texture?._hardwareTexture as { underlyingResource?: unknown; _getExistingMSAATexture?: (i?: number) => unknown } | undefined;
+                const depthHw = this._sceneTarget._depthStencilTexture?._hardwareTexture as { _getExistingMSAATexture?: (i?: number) => unknown } | undefined;
+                const msaaColor = colorHw?._getExistingMSAATexture?.(0);
+                const msaaDepth = depthHw?._getExistingMSAATexture?.(0);
+                if (msaaColor && msaaDepth && colorHw?.underlyingResource) {
+                    renderEncoder._discardResolvedMSAA(msaaColor, msaaDepth, colorHw.underlyingResource);
+                }
+            }
+        }
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
                 const eyeCamera = eyes[eye];
                 const postProcesses = this._getEyePostProcesses(eyeCamera);
                 const firstPostProcess = !prePassRenderer && postProcesses.length > 0 ? postProcesses[0] : null;
-                const savedFirstSamples = firstPostProcess ? firstPostProcess._samples : 1;
-                if (firstPostProcess && savedFirstSamples > 1) {
+                const firstPostProcessInternal = firstPostProcess as unknown as { _samples: number } | null;
+                const savedFirstSamples = firstPostProcessInternal ? firstPostProcessInternal._samples : 1;
+                if (firstPostProcessInternal && savedFirstSamples > 1) {
                     // _sceneTarget already rendered and resolved MSAA for both eyes; avoid allocating a second
                     // multisampled inputTexture just to hold the already-resolved eye slice.
-                    firstPostProcess._samples = 1;
+                    firstPostProcessInternal._samples = 1;
                 }
                 // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
                 scene._activeCamera = eyeCamera;
@@ -463,8 +479,8 @@ export class MultiviewPostProcessing {
                         manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                     }
                 } finally {
-                    if (firstPostProcess && savedFirstSamples > 1) {
-                        firstPostProcess._samples = savedFirstSamples;
+                    if (firstPostProcessInternal && savedFirstSamples > 1) {
+                        firstPostProcessInternal._samples = savedFirstSamples;
                     }
                 }
             }

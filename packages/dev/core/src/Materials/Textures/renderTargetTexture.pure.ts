@@ -1297,8 +1297,15 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 scene.incrementRenderId();
                 this._renderToTarget(this._singleCubeFaceIndex, useCameraPostProcess, dumpForDebug);
                 scene.resetCachedMaterial();
-                if (this._renderTarget?.texture?.generateMipMaps && this._singleCubeFaceIndex === 5) {
-                    engine.generateMipmaps(this._renderTarget.texture);
+                if (this._renderTarget?.texture?.generateMipMaps) {
+                    if (engine.isWebGPU) {
+                        (engine as unknown as { generateMipmaps(texture: InternalTexture, faceIndex?: number): void }).generateMipmaps(
+                            this._renderTarget.texture,
+                            this._singleCubeFaceIndex
+                        );
+                    } else if (this._singleCubeFaceIndex === 5) {
+                        engine.generateMipmaps(this._renderTarget.texture);
+                    }
                 }
             } else {
                 for (let face = 0; face < 6; face++) {
