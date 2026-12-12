@@ -1217,7 +1217,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             this._objectRenderer.activeCamera = eyes[0];
         }
 
-        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight(), this.getViewCount() > 1);
 
         const isReady = this._objectRenderer._checkReadiness();
 
@@ -1282,7 +1282,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             this._objectRenderer.activeCamera = eyes[0];
         }
 
-        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight(), this.getViewCount() > 1);
 
         // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
         // once), and an earlier render, from the scene or by hand, may have drawn it with the current one

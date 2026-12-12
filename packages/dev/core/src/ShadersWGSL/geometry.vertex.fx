@@ -118,11 +118,26 @@ varying vPreviousPosition: vec4f;
 #endif
 
 
+#if defined(MULTIVIEW) && defined(IRRADIANCE) && defined(REFLECTION) && defined(USEIRRADIANCEMAP) && defined(IRRADIANCE_SCATTER_MASK)
+flat varying vEyeLayer: u32;
+#endif
+
 #define CUSTOM_VERTEX_DEFINITIONS
 
 @vertex
 fn main(input : VertexInputs) -> FragmentInputs {
     var positionUpdated: vec3f = vertexInputs.position;
+#ifdef MULTIVIEW
+    var activeView: mat4x4f = scene.view;
+    var activeViewProjection: mat4x4f = scene.viewProjection;
+    if (vertexInputs.viewIndex != 0u) {
+        activeView = scene.viewR;
+        activeViewProjection = scene.viewProjectionR;
+    }
+    #if defined(IRRADIANCE) && defined(REFLECTION) && defined(USEIRRADIANCEMAP) && defined(IRRADIANCE_SCATTER_MASK)
+        vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
+    #endif
+#endif
 #ifdef HAS_NORMAL_ATTRIBUTE
     var normalUpdated: vec3f = vertexInputs.normal;
 #else
@@ -142,7 +157,11 @@ fn main(input : VertexInputs) -> FragmentInputs {
 
 	#if (defined(VELOCITY) || defined(VELOCITY_LINEAR)) && !defined(BONES_VELOCITY_ENABLED)
 	// Compute velocity before bones computation
+	#ifdef MULTIVIEW
+	vertexOutputs.vCurrentPosition = activeViewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+	#else
 	vertexOutputs.vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+	#endif
 	vertexOutputs.vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
 	#endif
 
@@ -151,7 +170,11 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	var worldPos: vec4f =  vec4f(finalWorld *  vec4f(positionUpdated, 1.0));
 
 	#ifdef BUMP
+	#ifdef MULTIVIEW
+	let vWorldView = activeView * finalWorld;
+	#else
 	let vWorldView = scene.view * finalWorld;
+	#endif
 		vertexOutputs.vWorldView0 = vWorldView[0];
 		vertexOutputs.vWorldView1 = vWorldView[1];
 		vertexOutputs.vWorldView2 = vWorldView[2];
@@ -163,14 +186,26 @@ fn main(input : VertexInputs) -> FragmentInputs {
         #ifdef NORMAL_WORLDSPACE
 			vertexOutputs.vNormalV = normalize((finalWorld *  vec4f(normalUpdated, 0.0)).xyz);
 		#else
+			#ifdef MULTIVIEW
+			vertexOutputs.vNormalV = normalize(((activeView * finalWorld) *  vec4f(normalUpdated, 0.0)).xyz);
+			#else
 			vertexOutputs.vNormalV = normalize(((scene.view * finalWorld) *  vec4f(normalUpdated, 0.0)).xyz);
+			#endif
 		#endif
 	#endif
 
+	#ifdef MULTIVIEW
+	vertexOutputs.vViewPos = activeView * worldPos;
+	#else
 	vertexOutputs.vViewPos = scene.view * worldPos;
+	#endif
 
 	#if (defined(VELOCITY) || defined(VELOCITY_LINEAR)) && defined(BONES_VELOCITY_ENABLED)
+		#ifdef MULTIVIEW
+		vertexOutputs.vCurrentPosition = activeViewProjection * finalWorld *  vec4f(positionUpdated, 1.0);
+		#else
 		vertexOutputs.vCurrentPosition = scene.viewProjection * finalWorld *  vec4f(positionUpdated, 1.0);
+		#endif
 
 		#if NUM_BONE_INFLUENCERS > 0
 			var previousInfluence: mat4x4f;
@@ -209,9 +244,17 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	#endif
 
 	#ifdef PROJECT_WORLD_VIEW_PROJECTION
+		#ifdef MULTIVIEW
+		vertexOutputs.position = activeViewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+		#else
 		vertexOutputs.position = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+		#endif
 	#else
+		#ifdef MULTIVIEW
+		vertexOutputs.position = activeViewProjection * worldPos;
+		#else
 		vertexOutputs.position = scene.viewProjection * worldPos;
+		#endif
 	#endif
 
 	#include<clipPlaneVertex>

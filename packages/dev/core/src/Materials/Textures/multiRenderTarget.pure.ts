@@ -112,6 +112,10 @@ export interface IMultiRenderTargetOptions {
      * If true, you will need to set the textures yourself by calling setTexture on the MultiRenderTarget.
      */
     dontCreateTextures?: boolean;
+    /**
+     * Define if the multi render target renders multiple views in a single multiview pass (default: false).
+     */
+    isMultiview?: boolean;
 }
 
 /**
@@ -126,6 +130,22 @@ export class MultiRenderTarget extends RenderTargetTexture {
     private _count: number;
     private _drawOnlyOnFirstAttachmentByDefault: boolean;
     private _textureNames?: string[];
+    private _isMultiview: boolean = false;
+
+    /**
+     * Gets whether this multi render target renders multiple views in a single multiview pass.
+     */
+    public get isMultiview(): boolean {
+        return this._isMultiview;
+    }
+
+    /**
+     * Gets the number of views rendered in a single pass by this multi render target.
+     * @returns the view count
+     */
+    public override getViewCount(): number {
+        return this._isMultiview ? Math.max(2, this._multiRenderTargetOptions?.layerCounts?.[0] ?? 2) : 1;
+    }
 
     /**
      * Get if draw buffers (render textures) are currently supported by the used hardware and browser.
@@ -222,6 +242,16 @@ export class MultiRenderTarget extends RenderTargetTexture {
         const generateDepthBuffer = !options || options.generateDepthBuffer === undefined ? true : options.generateDepthBuffer;
         const generateStencilBuffer = !options || options.generateStencilBuffer === undefined ? false : options.generateStencilBuffer;
         const samples = options && options.samples ? options.samples : 1;
+        this._isMultiview = !!(options && options.isMultiview);
+
+        if (this._isMultiview) {
+            const viewCount = Math.max(2, layerCounts[0] ?? 2);
+            this._size = {
+                width: this.getRenderWidth(),
+                height: this.getRenderHeight(),
+                layers: viewCount,
+            };
+        }
 
         this._multiRenderTargetOptions = {
             samplingModes: samplingModes,
@@ -241,6 +271,7 @@ export class MultiRenderTarget extends RenderTargetTexture {
             layerCounts: layerCounts,
             labels: textureNames,
             label: name,
+            isMultiview: this._isMultiview,
         };
 
         this._count = count;
@@ -520,6 +551,14 @@ export class MultiRenderTarget extends RenderTargetTexture {
      */
     public override resize(size: any) {
         this._processSizeParameter(size);
+        if (this._isMultiview) {
+            const viewCount = Math.max(2, this._multiRenderTargetOptions.layerCounts?.[0] ?? 2);
+            this._size = {
+                width: this.getRenderWidth(),
+                height: this.getRenderHeight(),
+                layers: viewCount,
+            };
+        }
         this._rebuild(false, undefined, this._textureNames);
     }
 

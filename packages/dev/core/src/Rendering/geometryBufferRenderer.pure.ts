@@ -274,6 +274,7 @@ export class GeometryBufferRenderer {
     private _enableIrradiance: boolean = false;
     private _enableObjectId: boolean = false;
     private _enableMeshBlendTag: boolean = false;
+    private _enableMultiview: boolean = false;
     private _depthFormat: number;
     private _clearColor = new Color4(0, 0, 0, 0);
     private _clearDepthColor = new Color4(0, 0, 0, 1); // sets an invalid value by default - depth in the depth texture is view.z, so 0 is not possible because view.z can't be less than camera.minZ
@@ -720,6 +721,54 @@ export class GeometryBufferRenderer {
             this.dispose();
             this._createRenderTargets();
         }
+    }
+
+    /**
+     * Gets whether single-pass WebGPU multiview rendering is enabled for the G buffer.
+     */
+    public get enableMultiview(): boolean {
+        return this._enableMultiview;
+    }
+
+    /**
+     * Sets whether single-pass WebGPU multiview rendering is enabled for the G buffer.
+     * When enabled on a WebGPU engine with multiview support (and without PrePass or velocity outputs),
+     * the G buffer allocates 2-layer 2D texture arrays and renders both eyes in a single pass.
+     */
+    public set enableMultiview(enable: boolean) {
+        if (this._enableMultiview === enable) {
+            return;
+        }
+        this._enableMultiview = enable;
+        if (!this._linkedWithPrePass) {
+            const prevRenderList = this._multiRenderTarget?.renderList ?? null;
+            const prevSamples = this._multiRenderTarget?.samples ?? 1;
+            const prevRefreshRate = this._multiRenderTarget?.refreshRate ?? 1;
+            const prevActiveCamera = this._multiRenderTarget?.activeCamera ?? null;
+            this.dispose();
+            this._createRenderTargets();
+            if (this._multiRenderTarget) {
+                this._multiRenderTarget.renderList = prevRenderList;
+                this._multiRenderTarget.refreshRate = prevRefreshRate;
+                this._multiRenderTarget.activeCamera = prevActiveCamera;
+                if (prevSamples > 1) {
+                    this._multiRenderTarget.samples = prevSamples;
+                }
+            }
+        }
+    }
+
+    private _isMultiviewEnabled(): boolean {
+        const engine = this._scene.getEngine();
+        return (
+            this._enableMultiview &&
+            !this._linkedWithPrePass &&
+            !this._enableVelocity &&
+            !this._enableVelocityLinear &&
+            engine.isWebGPU &&
+            !!engine.getCaps().multiview &&
+            this._useUbo
+        );
     }
 
     /**
@@ -1242,6 +1291,10 @@ export class GeometryBufferRenderer {
             defines.push("#define PROJECT_WORLD_VIEW_PROJECTION");
         }
 
+        if (this._multiRenderTarget.isMultiview) {
+            defines.push("#define MULTIVIEW");
+        }
+
         // Get correct effect
         const engine = this._scene.getEngine();
         const drawWrapper = subMesh._getDrawWrapper(undefined, true)!;
@@ -1443,12 +1496,29 @@ export class GeometryBufferRenderer {
             textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV ||
             textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
 
+        const useMultiview = this._isMultiviewEnabled();
+        const targetSize = useMultiview ? { width: dimensions.width, height: dimensions.height, layers: 2 } : dimensions;
+
         this._multiRenderTarget = new MultiRenderTarget(
             "gBuffer",
-            dimensions,
+            targetSize,
             count,
             this._scene,
-            { generateMipMaps: false, generateDepthTexture: true, types: textureTypes, formats: textureFormats, samplingModes, depthTextureFormat: this._depthFormat },
+            {
+                generateMipMaps: false,
+                generateDepthTexture: true,
+                types: textureTypes,
+                formats: textureFormats,
+                samplingModes,
+                depthTextureFormat: this._depthFormat,
+                ...(useMultiview
+                    ? {
+                          isMultiview: true,
+                          targetTypes: new Array(count).fill(Constants.TEXTURE_2D_ARRAY),
+                          layerCounts: new Array(count).fill(2),
+                      }
+                    : {}),
+            },
             textureNames.concat("gBuffer_DepthBuffer")
         );
         if (!this.isSupported) {
@@ -1461,7 +1531,7 @@ export class GeometryBufferRenderer {
         this._multiRenderTarget.renderParticles = false;
         this._multiRenderTarget.renderList = null;
         // with multiview, it holds the view of each eye, for the post-processes of each eye and the materials of both
-        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass;
+        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass && !useMultiview;
 
         // Depth is always the first texture in the geometry buffer renderer!
         const layoutAttachmentsAll = [true];
@@ -1489,9 +1559,11 @@ export class GeometryBufferRenderer {
         // clears the geometry buffer
         this._scene._observersDrawingIntoCameraTarget.set(onClearObserver, () => false);
 
-        this._multiRenderTarget.onBeforeBindObservable.add(() => {
+        const onBeforeBindObserver = this._multiRenderTarget.onBeforeBindObservable.add(() => {
             this._syncRenderTargetDimensions();
         });
+        // resizes the geometry buffer, never draws into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
 
         this._resizeObserver = engine.onResizeObservable.add(() => {
             this._syncRenderTargetDimensions();

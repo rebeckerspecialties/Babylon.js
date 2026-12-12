@@ -543,7 +543,7 @@ export class ObjectRenderer {
         return ubo;
     }
 
-    private _getSceneUBO(camera: Nullable<Camera>): UniformBuffer {
+    private _getSceneUBO(camera: Nullable<Camera>, forceMultiview = false): UniformBuffer {
         if (this._currentFrameId !== this._engine.frameId) {
             this._currentSceneUBOIndex = 0;
             this._currentFrameId = this._engine.frameId;
@@ -556,7 +556,7 @@ export class ObjectRenderer {
 
         // the layout the materials are compiled for: multiview when the camera of the pass renders both eyes at once (see PrepareDefinesForMultiview)
         const output = camera?.outputRenderTarget;
-        const isMultiview = !!output && output.getViewCount() > 1;
+        const isMultiview = forceMultiview || (!!output && output.getViewCount() > 1);
 
         // Check if we have enough UBOs or if the current one is compatible
         if (this._currentSceneUBOIndex >= this._sceneUBOs.length) {
@@ -713,31 +713,58 @@ export class ObjectRenderer {
     private _currentSceneCamera: Nullable<Camera> = null;
     private _currentTransformIsStereo = false;
     private _currentViewPassId = Constants.RENDERPASS_MAIN;
+    private _currentMultiviewSceneUBO: Nullable<UniformBuffer> = null;
+    private _isMultiviewPass = false;
 
     /**
      * This method makes sure everything is setup before "render" can be called
      * @param viewportWidth Width of the viewport to render to
      * @param viewportHeight Height of the viewport to render to
+     * @param renderMultiview True when the target renders both eyes in a single multiview pass
      */
-    public initRender(viewportWidth: number, viewportHeight: number): void {
+    public initRender(viewportWidth: number, viewportHeight: number, renderMultiview = false): void {
         const camera: Nullable<Camera> = this.activeCamera ?? this._scene.activeCamera;
 
         this._currentSceneCamera = this._scene.activeCamera;
-        // the pass sets the matrices of a single view: the views of a multiview camera are set again after it
+        // the pass sets the matrices of a single view unless it renders both eyes at once in multiview
         this._currentTransformIsStereo = this._scene._transformIsStereo;
+        const isMultiviewPass = !!(renderMultiview && camera);
+        this._isMultiviewPass = isMultiviewPass;
 
         if (this._useUBO) {
-            // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
-            this._currentSceneUBO = this._scene._singleViewSceneUbo;
             this._scene.getSceneUniformBuffer().unbindEffect();
-            this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
+            if (isMultiviewPass) {
+                this._currentMultiviewSceneUBO = this._scene._multiviewSceneUbo;
+                this._scene._setMultiviewSceneUniformBuffer(this._getSceneUBO(camera, true));
+            } else {
+                // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
+                this._currentSceneUBO = this._scene._singleViewSceneUbo;
+                this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
+            }
         }
 
         this.onInitRenderingObservable.notifyObservers(this);
 
         if (camera) {
             if (!this.dontSetTransformationMatrix) {
-                this._scene.setTransformMatrix(camera.getViewMatrix(), camera.getProjectionMatrix(true));
+                if (isMultiviewPass) {
+                    if (camera._renderingMultiview && camera._rigCameras.length >= 2) {
+                        const leftCamera = camera._rigCameras[0];
+                        const rightCamera = camera._rigCameras[1];
+                        this._scene.setTransformMatrix(
+                            leftCamera.getViewMatrix(),
+                            leftCamera.getProjectionMatrix(true),
+                            rightCamera.getViewMatrix(),
+                            rightCamera.getProjectionMatrix(true)
+                        );
+                    } else {
+                        const view = camera.getViewMatrix();
+                        const projection = camera.getProjectionMatrix(true);
+                        this._scene.setTransformMatrix(view, projection, view, projection);
+                    }
+                } else {
+                    this._scene.setTransformMatrix(camera.getViewMatrix(), camera.getProjectionMatrix(true));
+                }
             }
             // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
             this._scene._activeCamera = camera;
@@ -761,9 +788,16 @@ export class ObjectRenderer {
     public finishRender() {
         this._renderScheduled = false;
         const scene = this._scene;
+        const wasMultiviewPass = this._isMultiviewPass;
+        this._isMultiviewPass = false;
 
         if (this._useUBO) {
-            this._scene.setSceneUniformBuffer(this._currentSceneUBO);
+            if (wasMultiviewPass) {
+                this._scene._setMultiviewSceneUniformBuffer(this._currentMultiviewSceneUBO);
+                this._currentMultiviewSceneUBO = null;
+            } else {
+                this._scene.setSceneUniformBuffer(this._currentSceneUBO);
+            }
         }
 
         this._scene._viewPassId = this._currentViewPassId;
@@ -778,7 +812,7 @@ export class ObjectRenderer {
             if (this._currentTransformIsStereo) {
                 // both views, their UBO and the frustum covering both eyes
                 scene.updateTransformMatrix();
-            } else if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
+            } else if (wasMultiviewPass || (this.activeCamera && this.activeCamera !== scene.activeCamera)) {
                 scene.setTransformMatrix(this._currentSceneCamera.getViewMatrix(), this._currentSceneCamera.getProjectionMatrix(true));
             }
             this._engine.setViewport(this._currentSceneCamera.viewport);

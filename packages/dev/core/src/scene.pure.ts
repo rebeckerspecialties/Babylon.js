@@ -3165,6 +3165,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._projectionUpdateFlag = -1;
     }
 
+    /** @internal */
+    public _setMultiviewSceneUniformBuffer(ubo: Nullable<UniformBuffer>): void {
+        this._multiviewSceneUbo = ubo;
+        this._viewUpdateFlag = -1;
+        this._projectionUpdateFlag = -1;
+        this._viewUpdateFlagR = -1;
+        this._projectionUpdateFlagR = -1;
+    }
+
     private _floatingOriginScene: Scene | undefined = undefined;
     /**
      * True if floatingOriginMode was passed to engine or this scene creation otions.

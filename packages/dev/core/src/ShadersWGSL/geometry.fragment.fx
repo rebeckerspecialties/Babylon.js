@@ -111,6 +111,9 @@ uniform meshBlendTag: i32;
             uniform shadowTextureSize: vec2f;
         #endif
         #ifdef IRRADIANCE_SCATTER_MASK
+            #ifdef MULTIVIEW
+                flat varying vEyeLayer: u32;
+            #endif
             uniform vSubsurfaceWeight: f32;
             #include<samplerFragmentDeclaration>(_DEFINENAME_,SUBSURFACE_WEIGHT,_VARYINGNAME_,SubsurfaceWeight,_SAMPLERNAME_,subsurfaceWeight)
             uniform vSubsurfaceScatterAnisotropy: f32;
@@ -304,7 +307,12 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                     // backscattering when the anisotropy is negative.
                     let bendAmount: f32 = subsurface_weight * -min(subsurface_scatter_anisotropy, 0.0);
                     let mixedBendAmount: f32 = mix(bendAmount, -min(transmission_scatter_anisotropy, 0.0), transmission_weight);
-                    let viewVector: vec3f = normalize(scene.vEyePosition.xyz - input.vPositionW);
+                    #ifdef MULTIVIEW
+                        let eyePosition: vec3f = select(scene.vEyePosition.xyz, scene.vEyePositionR.xyz, input.vEyeLayer != 0u);
+                        let viewVector: vec3f = normalize(eyePosition - input.vPositionW);
+                    #else
+                        let viewVector: vec3f = normalize(scene.vEyePosition.xyz - input.vPositionW);
+                    #endif
                     let bentNormal: vec3f = mix(normalOutput, viewVector, mixedBendAmount * dot(normalOutput, viewVector));
                 #else
                     let bentNormal: vec3f = normalOutput;

@@ -25,6 +25,8 @@ import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type SubMesh } from "core/Meshes/subMesh";
 import { SmartArray } from "core/Misc/smartArray";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import { ReflectionProbe } from "core/Probes/reflectionProbe";
+import "core/Engines/Extensions/engine.multiview";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
@@ -603,6 +605,137 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             expect(renderer.enableMeshBlendingTag).toBe(false);
             expect(renderer.getTextureIndex(GeometryBufferRenderer.MESH_BLEND_TAG_TEXTURE_TYPE)).toBe(-1);
         } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
+describe("GeometryBufferRenderer multiview and deferred-clear observers", () => {
+    it("processes geometry.vertex WGSL with MULTIVIEW selecting viewR and viewProjectionR via viewIndex", () => {
+        const options: _IProcessingOptions = {
+            defines: ["#define MULTIVIEW", "#define DEPTH", "#define NORMAL", "#define HAS_NORMAL_ATTRIBUTE"],
+            indexParameters: { maxSimultaneousMorphTargets: 0 },
+            isFragment: false,
+            shouldUseHighPrecisionShader: true,
+            processor: new WebGPUShaderProcessorWGSL(),
+            supportsUniformBuffers: true,
+            shadersRepository: "",
+            includesShadersStore: ShaderStore.IncludesShadersStoreWGSL,
+            version: "100",
+            platformName: "WEBGPU",
+            processingContext: new WebGPUShaderProcessingContext(ShaderLanguage.WGSL),
+            isNDCHalfZRange: true,
+            useReverseDepthBuffer: false,
+        };
+        let code = "";
+        Initialize(options);
+        Process(geometryVertexShaderWGSL.shader, options, (processedCode) => (code = processedCode));
+        expect(code).toContain("scene.viewR");
+        expect(code).toContain("scene.viewProjectionR");
+        expect(code).toContain("viewIndex");
+    });
+
+    it("allocates a 2-layer 2D array MRT, preserves layers on resize, emits MULTIVIEW, and uses an isolated multiview Scene UBO", async () => {
+        const engine = new NullEngine();
+        const createTarget = mockMultipleRenderTargets(engine);
+        vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+        vi.spyOn(engine, "supportsUniformBuffers", "get").mockReturnValue(true);
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation(() => {});
+        engine.getCaps().multiview = true;
+
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene, { width: 128, height: 96 });
+        try {
+            const mesh = CreateBox("mvBox", {}, scene);
+            mesh.material = new StandardMaterial("mvMat", scene);
+
+            const customList = [mesh];
+            renderer.renderList = customList;
+            renderer.getGBuffer().refreshRate = 2;
+
+            renderer.enableMultiview = true;
+            const gbuf = renderer.getGBuffer();
+            expect(gbuf.isMultiview).toBe(true);
+            expect(gbuf.getViewCount()).toBe(2);
+            expect(gbuf._renderEyeTargetsInMultiview).toBe(false);
+            expect(gbuf.renderList).toBe(customList);
+            expect(gbuf.refreshRate).toBe(2);
+            expect(createTarget.mock.lastCall![0]).toMatchObject({ width: 128, height: 96, layers: 2 });
+            expect(createTarget.mock.lastCall![1]).toMatchObject({
+                isMultiview: true,
+                targetTypes: [Constants.TEXTURE_2D_ARRAY, Constants.TEXTURE_2D_ARRAY],
+                layerCounts: [2, 2],
+            });
+
+            // Resize without passing layers preserves layers: 2
+            gbuf.resize({ width: 256, height: 192 });
+            expect(createTarget.mock.lastCall![0]).toMatchObject({ width: 256, height: 192, layers: 2 });
+            expect(gbuf.getViewCount()).toBe(2);
+
+            await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
+            expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain("#define MULTIVIEW");
+
+            // Verify single-pass stereo render uses an isolated multiview UBO and restores scene's UBO
+            const parentCam = new FreeCamera("xrHead", new Vector3(0, 1, -5), scene);
+            const leftCam = new FreeCamera("xrLeft", new Vector3(-0.03, 1, -5), scene);
+            const rightCam = new FreeCamera("xrRight", new Vector3(0.03, 1, -5), scene);
+            parentCam._rigCameras = [leftCam, rightCam];
+            parentCam._renderingMultiview = true;
+            scene.activeCamera = parentCam;
+            scene._createMultiviewUbo();
+            const sceneMvUbo = scene._multiviewSceneUbo;
+            scene.updateTransformMatrix();
+
+            let uboDuringRender: unknown = null;
+            let multiviewActiveDuringRender = false;
+            gbuf.onBeforeRenderObservable.addOnce(() => {
+                uboDuringRender = scene.getSceneUniformBuffer();
+                multiviewActiveDuringRender = scene._multiviewSceneUboIsActive;
+            });
+            gbuf.render();
+            expect(multiviewActiveDuringRender).toBe(true);
+            expect(uboDuringRender).not.toBeNull();
+            expect(uboDuringRender).not.toBe(sceneMvUbo);
+            expect(scene._multiviewSceneUbo).toBe(sceneMvUbo);
+
+            // Enabling velocity falls back to non-multiview targets
+            renderer.enableVelocity = true;
+            expect(renderer.getGBuffer().isMultiview).toBe(false);
+            expect(renderer.getGBuffer().getViewCount()).toBe(1);
+        } finally {
+            vi.restoreAllMocks();
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("marks GeometryBufferRenderer onBeforeBind and ReflectionProbe internal observers as not drawing into camera target", () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        const probe = new ReflectionProbe("probe", 32, scene, false);
+        try {
+            const gbuf = renderer.getGBuffer();
+            for (const obs of gbuf.onBeforeBindObservable.observers) {
+                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
+            }
+            for (const obs of probe.cubeTexture.onBeforeRenderObservable.observers) {
+                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
+            }
+            for (const obs of probe.cubeTexture.onBeforeBindObservable.observers) {
+                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
+            }
+            for (const obs of probe.cubeTexture.onAfterUnbindObservable.observers) {
+                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
+            }
+        } finally {
+            probe.dispose();
             renderer.dispose();
             scene.dispose();
             engine.dispose();
