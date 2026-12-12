@@ -267,4 +267,46 @@ describe("WebXRWebGPUCompositionLayerRenderTargetTextureProvider", () => {
             expect(owned.destroy).toHaveBeenCalledOnce();
         });
     });
+
+    it("falls back to single-view when a multiview-enabled layer receives a mono 1-layer subimage", () => {
+        const wrapper = new WebXRWebGPUCompositionLayerWrapper(
+            () => 2,
+            () => 1,
+            layer,
+            "XRProjectionLayer",
+            true,
+            (sessionManager) => new WebXRWebGPUCompositionLayerRenderTargetTextureProvider(sessionManager, binding as unknown as GPUBinding, wrapper, "depth24plus-stencil8")
+        );
+        const provider = wrapper.createRenderTargetTextureProvider({ scene, currentFrame } as unknown as WebXRSessionManager);
+        const monoColor = { label: "mono-color", width: 1170, height: 2532, depthOrArrayLayers: 1, sampleCount: 1 } as GPUTexture;
+        const monoDepth = { label: "mono-depth", width: 1170, height: 2532, depthOrArrayLayers: 1, sampleCount: 1 } as GPUTexture;
+        binding.getSubImage.mockReturnValue(createSubImage(monoColor, monoDepth));
+
+        const target = provider.getRenderTargetTextureForEye("none")!;
+
+        expect((target as any).isMultiview).toBe(false);
+        expect(target.getInternalTexture()!.isMultiview).toBe(false);
+        expect(target.getInternalTexture()!.depth).toBe(1);
+    });
+
+    it("preserves multiview when a multiview-enabled layer receives a 2-layer stereo subimage", () => {
+        const wrapper = new WebXRWebGPUCompositionLayerWrapper(
+            () => 2,
+            () => 1,
+            layer,
+            "XRProjectionLayer",
+            true,
+            (sessionManager) => new WebXRWebGPUCompositionLayerRenderTargetTextureProvider(sessionManager, binding as unknown as GPUBinding, wrapper, "depth24plus-stencil8")
+        );
+        const provider = wrapper.createRenderTargetTextureProvider({ scene, currentFrame } as unknown as WebXRSessionManager);
+        const stereoColor = { label: "stereo-color", width: 1440, height: 1584, depthOrArrayLayers: 2, sampleCount: 1 } as GPUTexture;
+        const stereoDepth = { label: "stereo-depth", width: 1440, height: 1584, depthOrArrayLayers: 2, sampleCount: 1 } as GPUTexture;
+        binding.getSubImage.mockReturnValue(createSubImage(stereoColor, stereoDepth));
+
+        const target = provider.getRenderTargetTextureForEye("left")!;
+
+        expect((target as any).isMultiview).toBe(true);
+        expect(target.getInternalTexture()!.isMultiview).toBe(true);
+        expect(target.getInternalTexture()!.depth).toBe(2);
+    });
 });

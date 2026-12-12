@@ -70,10 +70,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
 
     private _wrapColorTexture(texture: GPUTexture, multiview = false): InternalTexture {
         const internal = this._webgpuEngine.wrapWebGPUTexture(texture, false);
+        const effectiveMultiview = multiview && (texture.depthOrArrayLayers === undefined || texture.depthOrArrayLayers >= 2);
         internal.samples = texture.sampleCount;
-        internal.is2DArray = multiview || texture.depthOrArrayLayers > 1;
-        internal.depth = multiview ? Math.max(2, texture.depthOrArrayLayers) : texture.depthOrArrayLayers;
-        internal.isMultiview = multiview;
+        internal.is2DArray = effectiveMultiview || texture.depthOrArrayLayers > 1;
+        internal.depth = effectiveMultiview ? Math.max(2, texture.depthOrArrayLayers || 2) : texture.depthOrArrayLayers;
+        internal.isMultiview = effectiveMultiview;
         return internal;
     }
 
