@@ -290,6 +290,8 @@
         "ShadersWGSL/meshUVSpaceRendererMasker.vertex.ts": ["shader-store-write"],
         "ShadersWGSL/minmaxRedux.fragment.ts": ["shader-store-write"],
         "ShadersWGSL/motionBlur.fragment.ts": ["shader-store-write"],
+        "ShadersWGSL/multiviewEyesOutput.fragment.ts": ["shader-store-write"],
+        "ShadersWGSL/multiviewEyesOutput.vertex.ts": ["shader-store-write"],
         "ShadersWGSL/noise.fragment.ts": ["shader-store-write"],
         "ShadersWGSL/oitBackBlend.fragment.ts": ["shader-store-write"],
         "ShadersWGSL/oitFinal.fragment.ts": ["shader-store-write"],
@@ -337,6 +339,7 @@
         "ShadersWGSL/volumetricLightingBlendVolume.fragment.ts": ["shader-store-write"],
         "ShadersWGSL/volumetricLightingRenderVolume.fragment.ts": ["shader-store-write"],
         "ShadersWGSL/volumetricLightingRenderVolume.vertex.ts": ["shader-store-write"],
-        "ShadersWGSL/vrDistortionCorrection.fragment.ts": ["shader-store-write"]
+        "ShadersWGSL/vrDistortionCorrection.fragment.ts": ["shader-store-write"],
+        "ShadersWGSL/vrMultiviewToSingleview.fragment.ts": ["shader-store-write"]
     }
 }
