@@ -118,4 +118,46 @@ describe("WebGPUEngine clear quad initialization", () => {
         expect(device.destroy).toHaveBeenCalledOnce();
         expect(EngineStore.Instances).toHaveLength(0);
     });
+
+    it("propagates multiview viewCount to clearQuad render bundle encoders and pipeline cache", async () => {
+        const device = MockWebGPU();
+        const createRenderBundleEncoder = vi.fn(() => ({
+            setPipeline: vi.fn(),
+            setBindGroup: vi.fn(),
+            draw: vi.fn(),
+            finish: vi.fn(() => ({})),
+        }));
+        const createBindGroup = vi.fn(() => ({}));
+        const createBindGroupLayout = vi.fn(() => ({}));
+        const createPipelineLayout = vi.fn(() => ({}));
+        Object.assign(device, { createRenderBundleEncoder, createBindGroup, createBindGroupLayout, createPipelineLayout });
+        const engine = CreateEngineWithoutSwapChain();
+        await engine.initAsync();
+
+        const clearQuad = (engine as any)._clearQuad;
+        clearQuad.setColorFormat("rgba8unorm");
+        clearQuad.setDepthStencilFormat("depth24plus-stencil8");
+        clearQuad.setViewCount(1);
+        const monoBundle = clearQuad.clear(null, { r: 0, g: 0, b: 0, a: 1 }, true, false, 4);
+        clearQuad.setViewCount(2);
+        const stereoBundle = clearQuad.clear(null, { r: 0, g: 0, b: 0, a: 1 }, true, false, 4);
+        const stereoBundle1x = clearQuad.clear(null, { r: 0, g: 0, b: 0, a: 1 }, true, false, 1);
+
+        expect(monoBundle).not.toBe(stereoBundle);
+        expect(stereoBundle).not.toBe(stereoBundle1x);
+        expect(createRenderBundleEncoder).toHaveBeenNthCalledWith(
+            1,
+            expect.objectContaining({ colorFormats: ["rgba8unorm"], depthStencilFormat: "depth24plus-stencil8", sampleCount: 4 })
+        );
+        expect((createRenderBundleEncoder.mock.calls[0][0] as any).viewCount).toBeUndefined();
+        expect(createRenderBundleEncoder).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({ colorFormats: ["rgba8unorm"], depthStencilFormat: "depth24plus-stencil8", sampleCount: 4, viewCount: 2 })
+        );
+        expect(createRenderBundleEncoder).toHaveBeenNthCalledWith(
+            3,
+            expect.objectContaining({ colorFormats: ["rgba8unorm"], depthStencilFormat: "depth24plus-stencil8", sampleCount: 1, viewCount: 2 })
+        );
+        expect(device.createRenderPipeline).toHaveBeenCalledWith(expect.objectContaining({ viewCount: 2 }));
+    });
 });

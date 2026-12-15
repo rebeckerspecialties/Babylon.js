@@ -89,7 +89,7 @@ export class ReflectionProbe {
 
         const useReverseDepthBuffer = scene.getEngine().useReverseDepthBuffer;
 
-        this._renderTargetTexture.onBeforeRenderObservable.add((faceIndex: number) => {
+        const onBeforeRenderObserver = this._renderTargetTexture.onBeforeRenderObservable.add((faceIndex: number) => {
             if (this._sceneUBOs) {
                 scene.setSceneUniformBuffer(this._sceneUBOs[faceIndex]);
                 scene.getSceneUniformBuffer().unbindEffect();
@@ -144,10 +144,11 @@ export class ReflectionProbe {
             }
             scene._forcedViewPosition = this.position;
         });
+        scene._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
 
         let currentApplyByPostProcess: boolean;
 
-        this._renderTargetTexture.onBeforeBindObservable.add(() => {
+        const onBeforeBindObserver = this._renderTargetTexture.onBeforeBindObservable.add(() => {
             const engine = scene.getEngine();
             this._currentSceneUBO = scene.getSceneUniformBuffer();
             if (engine._enableGPUDebugMarkers) {
@@ -158,8 +159,9 @@ export class ReflectionProbe {
                 scene.imageProcessingConfiguration.applyByPostProcess = true;
             }
         });
+        scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
 
-        this._renderTargetTexture.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._renderTargetTexture.onAfterUnbindObservable.add(() => {
             const engine = scene.getEngine();
             scene.imageProcessingConfiguration.applyByPostProcess = currentApplyByPostProcess;
             scene._forcedViewPosition = null;
@@ -171,6 +173,7 @@ export class ReflectionProbe {
                 engine._debugPopGroup?.();
             }
         });
+        scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
     }
 
     /** Gets or sets the number of samples to use for multi-sampling (0 by default). Required WebGL2 */

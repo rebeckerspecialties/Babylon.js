@@ -46,6 +46,10 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setMRTAttachments(attachments);
     }
 
+    public setViewCount(viewCount: number): void {
+        this._cacheRenderPipeline.setViewCount(viewCount);
+    }
+
     constructor(device: GPUDevice, engine: WebGPUEngine, emptyVertexBuffer: VertexBuffer) {
         this._device = device;
         this._engine = engine;
@@ -115,15 +119,19 @@ export class WebGPUClearQuad {
             }
 
             const depthStencilFormatIndex = renderableTextureFormatToIndex[this._depthTextureFormat ?? 0];
+            const viewCount = this._cacheRenderPipeline.viewCount;
+            const effectiveSampleCount = WebGPUTextureHelper.GetSample(sampleCount);
 
-            this._keyTemp[idx] =
+            this._keyTemp[idx++] =
                 (clearColor ? clearColor.r + clearColor.g * 256 + clearColor.b * 256 * 256 + clearColor.a * 256 * 256 * 256 : 0) +
                 (clearDepth ? 2 ** 32 : 0) +
                 (clearStencil ? 2 ** 33 : 0) +
                 (this._engine.useReverseDepthBuffer ? 2 ** 34 : 0) +
                 (isRTTPass ? 2 ** 35 : 0) +
-                (sampleCount > 1 ? 2 ** 36 : 0) +
+                (effectiveSampleCount > 1 ? 2 ** 36 : 0) +
                 depthStencilFormatIndex * 2 ** 37;
+            this._keyTemp[idx++] = effectiveSampleCount;
+            this._keyTemp[idx] = viewCount;
 
             bundleKey = this._keyTemp.join("_");
             bundle = this._bundleCache[bundleKey];
@@ -132,12 +140,16 @@ export class WebGPUClearQuad {
                 return bundle;
             }
 
-            renderPass2 = this._device.createRenderBundleEncoder({
+            const bundleDescriptor: GPURenderBundleEncoderDescriptor = {
                 label: "clearQuadRenderBundle",
                 colorFormats: this._cacheRenderPipeline.colorFormats,
                 depthStencilFormat: this._depthTextureFormat,
-                sampleCount: WebGPUTextureHelper.GetSample(sampleCount),
-            });
+                sampleCount: effectiveSampleCount,
+            };
+            if (viewCount > 1) {
+                (bundleDescriptor as { viewCount?: number }).viewCount = viewCount;
+            }
+            renderPass2 = this._device.createRenderBundleEncoder(bundleDescriptor);
         }
 
         this._cacheRenderPipeline.setDepthWriteEnabled(!!clearDepth);
