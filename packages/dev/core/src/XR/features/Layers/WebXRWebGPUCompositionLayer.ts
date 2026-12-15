@@ -62,18 +62,25 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
     }
 
     protected _getRenderTargetForSubImage(subImage: XRGPUSubImage, eye: XREye = "none") {
-        const isMultiview = this.layerWrapper.isMultiview;
+        const colorTexture = subImage.colorTexture;
+        const layerCount = colorTexture.depthOrArrayLayers;
+        // Mono XR sessions (e.g. handheld ARKit/ARCore on multiview-capable GPUs) provide 1-layer
+        // textures and eye === "none" even when the layer requested multiview on init.
+        const isMultiview = this.layerWrapper.isMultiview && eye !== "none" && (layerCount === undefined || layerCount >= 2);
         const lastSubImage = this._lastSubImages.get(eye);
         const eyeIndex = isMultiview ? 0 : eye == "right" ? 1 : 0;
 
-        const colorTexture = subImage.colorTexture;
         const colorTextureWidth = colorTexture.width;
         const colorTextureHeight = colorTexture.height;
 
         const depthStencilTexture = subImage.depthStencilTexture ?? null;
 
         const existingRenderTarget = this._renderTargetTexturesByEye[eyeIndex];
-        const sizeChanged = !existingRenderTarget || lastSubImage?.colorTexture.width !== colorTextureWidth || lastSubImage?.colorTexture.height !== colorTextureHeight;
+        const sizeChanged =
+            !existingRenderTarget ||
+            existingRenderTarget.isMultiview !== isMultiview ||
+            lastSubImage?.colorTexture.width !== colorTextureWidth ||
+            lastSubImage?.colorTexture.height !== colorTextureHeight;
 
         if (sizeChanged) {
             if (existingRenderTarget) {
@@ -88,10 +95,10 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
                 colorTexture,
                 depthStencilTexture,
                 this._depthStencilFormat,
-                this.layerWrapper.isMultiview,
+                isMultiview,
                 this._xrSessionManager._takePreparedProjectionRenderer &&
                     !existingRenderTarget &&
-                    !this.layerWrapper.isMultiview &&
+                    !isMultiview &&
                     this.layerWrapper.layerType === "XRProjectionLayer" &&
                     this._xrSessionManager._getBaseLayerWrapper() === this.layerWrapper
                     ? this._xrSessionManager._takePreparedProjectionRenderer(eye)
