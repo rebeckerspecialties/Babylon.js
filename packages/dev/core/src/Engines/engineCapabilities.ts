@@ -99,6 +99,8 @@ export interface EngineCapabilities {
     supportOcclusionQuery: boolean;
     /** Defines if multiview is supported (https://www.khronos.org/registry/webgl/extensions/WEBGL_multiview/) */
     multiview?: any;
+    /** Defines if multisampled 2D array render targets are supported for multiview MSAA */
+    multiviewMSAA?: boolean;
     /** Defines if oculus multiview is supported (https://developer.oculus.com/documentation/oculus-browser/latest/concepts/browser-multiview/) */
     oculusMultiview?: any;
     /** Function used to let the system compiles shaders in background */

@@ -269,7 +269,8 @@ export class PostProcess {
 
     protected _webGPUReady = false;
 
-    private _options: number | { width: number; height: number };
+    /** @internal */
+    public _options: number | { width: number; height: number };
     private _reusable = false;
     private _renderId = 0;
     /** @internal The type of the textures of the post process */
