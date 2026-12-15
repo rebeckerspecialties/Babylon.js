@@ -122,6 +122,7 @@ function createFakeEngine() {
     fakeEngine._lazyClearBoundLayer = 0;
     fakeEngine._cacheTextureViews = new WebGPUCacheTextureView();
     fakeEngine._cacheRenderPipeline = {
+        setViewCount: vi.fn(),
         setColorFormat: vi.fn(),
         setDepthStencilFormat: vi.fn(),
         setMRT: vi.fn(),
@@ -246,9 +247,9 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
         fakeEngine.unBindFramebuffer(rtWrapper);
 
         expect(submittedPasses).toHaveLength(3);
-        expect(getDepthMSAA).toHaveBeenNthCalledWith(1, 4, 0);
-        expect(getDepthMSAA).toHaveBeenNthCalledWith(2, 4, 1);
-        expect(getDepthMSAA).toHaveBeenNthCalledWith(3, 4, 0);
+        expect(getDepthMSAA).toHaveBeenNthCalledWith(1, 4, 0, 1);
+        expect(getDepthMSAA).toHaveBeenNthCalledWith(2, 4, 1, 1);
+        expect(getDepthMSAA).toHaveBeenNthCalledWith(3, 4, 0, 1);
 
         const pass0Color = Array.from(submittedPasses[0].colorAttachments)[0]!;
         const pass1Color = Array.from(submittedPasses[1].colorAttachments)[0]!;
