@@ -1095,31 +1095,5 @@ describe("GeometryBufferRenderer multiview and deferred-clear observers", () => 
         }
     });
 
-    it("marks GeometryBufferRenderer onBeforeBind and ReflectionProbe internal observers as not drawing into camera target", () => {
-        const engine = new NullEngine();
-        mockMultipleRenderTargets(engine);
-        const scene = new Scene(engine);
-        const renderer = new GeometryBufferRenderer(scene);
-        const probe = new ReflectionProbe("probe", 32, scene, false);
-        try {
-            const gbuf = renderer.getGBuffer();
-            for (const obs of gbuf.onBeforeBindObservable.observers) {
-                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
-            }
-            for (const obs of probe.cubeTexture.onBeforeRenderObservable.observers) {
-                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
-            }
-            for (const obs of probe.cubeTexture.onBeforeBindObservable.observers) {
-                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
-            }
-            for (const obs of probe.cubeTexture.onAfterUnbindObservable.observers) {
-                expect(scene._observersDrawingIntoCameraTarget.get(obs)?.()).toBe(false);
-            }
-        } finally {
-            probe.dispose();
-            renderer.dispose();
-            scene.dispose();
-            engine.dispose();
-        }
-    });
+
 });

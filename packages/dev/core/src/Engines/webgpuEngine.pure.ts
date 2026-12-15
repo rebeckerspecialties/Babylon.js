@@ -3682,7 +3682,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._cacheRenderPipeline.mrtTextureArray ?? [],
             this._cacheRenderPipeline.mrtTextureCount
         );
-        this._clearQuad.setViewCount(this._cacheRenderPipeline.viewCount);
+        this._clearQuad.setViewCount?.(this._cacheRenderPipeline.viewCount);
 
         if (!this.compatibilityMode) {
             this._bundleList.addItem(new WebGPURenderItemStencilRef(this._clearStencilValue));
