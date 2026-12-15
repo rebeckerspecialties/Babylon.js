@@ -663,7 +663,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     this._sessionPointerIds.clear();
                     for (const pointerId of sessionPointerIds) {
                         try {
-                            this.scene._inputManager._simulatePointerOut(pointerId, this);
+                            this.scene._inputManager._simulatePointerOut(pointerId);
                         } catch (error) {
                             failure ||= { error };
                         }

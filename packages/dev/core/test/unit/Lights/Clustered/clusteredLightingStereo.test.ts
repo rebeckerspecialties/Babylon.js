@@ -342,6 +342,8 @@ describe("Clustered lights with stereo cameras", () => {
         it("binds the lights of each eye for its viewport when the scene renders the rig", () => {
             const rig = CreateRig(scene, false);
             const container = new ClusteredLightContainer("cluster", [], scene);
+            // NullEngine never readies the container's proxy mesh (#19375 checks container._isReady() on frame 1).
+            vi.spyOn(container, "_isReady").mockReturnValue(true);
             CreateLights(container);
             const mesh = CreateBox("box", {}, scene);
             mesh.position.z = 3;
