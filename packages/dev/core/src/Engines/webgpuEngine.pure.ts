@@ -6528,7 +6528,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (depthInternal) {
             depthInternal.is2DArray = true;
             depthInternal.depth = 2;
-            rtWrapper.setDepthStencilTexture(depthInternal);
+            rtWrapper.setDepthStencilTexture(depthInternal, false);
         }
 
         return rtWrapper;
