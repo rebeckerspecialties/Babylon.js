@@ -169,14 +169,18 @@ export class WebGPUBundleList {
         this._currentItemIsBundle = false;
     }
 
-    public getBundleEncoder(colorFormats: (GPUTextureFormat | null)[], depthStencilFormat: GPUTextureFormat | undefined, sampleCount: number): GPURenderBundleEncoder {
+    public getBundleEncoder(colorFormats: (GPUTextureFormat | null)[], depthStencilFormat: GPUTextureFormat | undefined, sampleCount: number, viewCount = 1): GPURenderBundleEncoder {
         if (!this._currentItemIsBundle) {
             this.addBundle();
-            this._bundleEncoder = this._device.createRenderBundleEncoder({
+            const descriptor: GPURenderBundleEncoderDescriptor = {
                 colorFormats,
                 depthStencilFormat,
                 sampleCount: WebGPUTextureHelper.GetSample(sampleCount),
-            });
+            };
+            if (viewCount > 1) {
+                (descriptor as { viewCount?: number }).viewCount = viewCount;
+            }
+            this._bundleEncoder = this._device.createRenderBundleEncoder(descriptor);
         }
         return this._bundleEncoder!;
     }

@@ -403,7 +403,7 @@ export class SubMesh implements ICullable {
     }
 
     private _isMultiMaterial(material: Material): material is MultiMaterial {
-        return (material as MultiMaterial).getSubMaterial !== undefined;
+        return material._isMultiMaterial ?? (material as MultiMaterial).getSubMaterial !== undefined;
     }
 
     // Methods

@@ -162,6 +162,7 @@ export abstract class WebGPUCacheRenderPipeline {
     private _cullEnabled: boolean;
     private _cullFace: number;
     private _clampDepth: boolean;
+    private _viewCount: number = 1;
     private _rasterizationState: number;
     private _depthBias: number;
     private _depthBiasClamp: number = 0;
@@ -220,6 +221,7 @@ export abstract class WebGPUCacheRenderPipeline {
         this.setAlphaToCoverage(false);
         this.resetDepthCullingState();
         this.setClampDepth(false);
+        this.setViewCount(1);
         this.setDepthBias(0);
         //this.setDepthBiasClamp(0);
         this._webgpuColorFormat = [WebGPUConstants.TextureFormat.BGRA8Unorm];
@@ -367,6 +369,14 @@ export abstract class WebGPUCacheRenderPipeline {
 
     public setCullFace(cullFace: number): void {
         this._cullFace = cullFace;
+    }
+
+    public get viewCount(): number {
+        return this._viewCount;
+    }
+
+    public setViewCount(viewCount: number): void {
+        this._viewCount = viewCount > 1 ? viewCount : 1;
     }
 
     public setClampDepth(clampDepth: boolean): void {
@@ -878,8 +888,18 @@ export abstract class WebGPUCacheRenderPipeline {
         const alphaToCoverage = this._alphaToCoverageEnabled && sampleCount > 1 ? 1 : 0;
         const writeMask = this._writeMask & 0xf;
         const mrtEnabledMask = this._mrtAttachments > 0 ? this._mrtEnabledMask & ((1 << this._mrtFormats.length) - 1) : 0;
+        const viewCountBits = this._viewCount > 1 ? this._viewCount & 0xf : 0;
         const rasterizationState =
-            frontFace - 1 + (cullMode << 1) + (clampDepth << 3) + (alphaToCoverage << 4) + (topology << 5) + (sampleCount << 8) + (writeMask << 13) + (mrtEnabledMask << 17);
+            frontFace -
+            1 +
+            (cullMode << 1) +
+            (clampDepth << 3) +
+            (alphaToCoverage << 4) +
+            (topology << 5) +
+            (sampleCount << 8) +
+            (writeMask << 13) +
+            (mrtEnabledMask << 17) +
+            (viewCountBits << 25);
 
         if (this._rasterizationState !== rasterizationState) {
             this._rasterizationState = rasterizationState;
@@ -1264,8 +1284,8 @@ export abstract class WebGPUCacheRenderPipeline {
             primitiveState.stripIndexFormat = stripIndexFormat;
         }
 
-        return {
-            label: `RenderPipeline_${colorStates[0]?.format ?? "nooutput"}_${this._webgpuDepthStencilFormat ?? "nodepth"}_samples${sampleCount}_textureState${this._textureState}`,
+        const descriptor: GPURenderPipelineDescriptor = {
+            label: `RenderPipeline_${colorStates[0]?.format ?? "nooutput"}_${this._webgpuDepthStencilFormat ?? "nodepth"}_samples${sampleCount}_textureState${this._textureState}${this._viewCount > 1 ? `_views${this._viewCount}` : ""}`,
             layout: pipelineLayout,
             vertex: {
                 module: webgpuPipelineContext.stages!.vertexStage.module,
@@ -1300,6 +1320,10 @@ export abstract class WebGPUCacheRenderPipeline {
                           depthBiasSlopeScale: topologyIsTriangle ? this._depthBiasSlopeScale : 0,
                       },
         };
+        if (this._viewCount > 1) {
+            (descriptor as { viewCount?: number }).viewCount = this._viewCount;
+        }
+        return descriptor;
     }
 
     private _createRenderPipeline(effect: Effect, topology: GPUPrimitiveTopology, sampleCount: number): GPURenderPipeline {

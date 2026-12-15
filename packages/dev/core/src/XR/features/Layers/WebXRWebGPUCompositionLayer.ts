@@ -62,8 +62,9 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
     }
 
     protected _getRenderTargetForSubImage(subImage: XRGPUSubImage, eye: XREye = "none") {
+        const isMultiview = this.layerWrapper.isMultiview;
         const lastSubImage = this._lastSubImages.get(eye);
-        const eyeIndex = eye == "right" ? 1 : 0;
+        const eyeIndex = isMultiview ? 0 : eye == "right" ? 1 : 0;
 
         const colorTexture = subImage.colorTexture;
         const colorTextureWidth = colorTexture.width;
@@ -115,7 +116,7 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
         // index for this eye, so route it into the render target's bind so each eye renders into its own
         // layer. For non-layered textures this is 0 (unchanged behavior).
         const renderTargetTexture = this._renderTargetTexturesByEye[eyeIndex];
-        renderTargetTexture.layerIndex = subImage.getViewDescriptor().baseArrayLayer ?? 0;
+        renderTargetTexture.layerIndex = isMultiview ? 0 : (subImage.getViewDescriptor().baseArrayLayer ?? 0);
 
         return renderTargetTexture;
     }
