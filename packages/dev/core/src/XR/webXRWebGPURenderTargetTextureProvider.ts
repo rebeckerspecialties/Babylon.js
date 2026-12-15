@@ -106,10 +106,17 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * @param width the width of the render target
      * @param height the height of the render target
      * @param multiview whether the render target should be a multiview render target
+     * @param _isTextureArray unused for WebGPU shells (arrayness is derived from the GPUTexture)
      * @param options optional single-view shell initialization options
      * @returns the created (but not yet registered) render target texture
      */
-    protected override _createRenderTargetTextureShell(width: number, height: number, multiview: boolean, options?: RenderTargetTextureOptions): RenderTargetTexture {
+    protected override _createRenderTargetTextureShell(
+        width: number,
+        height: number,
+        multiview: boolean,
+        _isTextureArray = false,
+        options?: RenderTargetTextureOptions
+    ): RenderTargetTexture {
         const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", multiview ? { width, height, layers: 2 } : { width, height }, this._scene, options);
         renderTargetTexture.isMultiview = multiview;
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;

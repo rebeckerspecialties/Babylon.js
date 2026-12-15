@@ -1668,11 +1668,9 @@ export class GeometryBufferRenderer {
             engine.bindAttachments(attachmentsAll);
         });
 
-        const onBeforeBindObserver = this._multiRenderTarget.onBeforeBindObservable.add(() => {
+        this._multiRenderTarget.onBeforeBindObservable.add(() => {
             this._syncRenderTargetDimensions();
         });
-        // resizes the geometry buffer, never draws into the camera's target
-        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
 
         this._resizeObserver = engine.onResizeObservable.add(() => {
             this._syncRenderTargetDimensions();

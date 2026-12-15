@@ -60,11 +60,18 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
      * @param width the width of the render target
      * @param height the height of the render target
      * @param multiview whether the render target should be a multiview render target
+     * @param isTextureArray whether a single-view target wraps a layer of a 2D texture array
      * @param options optional attachments and draw context for a single-view target
      * @returns the created (but not yet registered) render target texture
      */
-    protected _createRenderTargetTextureShell(width: number, height: number, multiview: boolean, options?: RenderTargetTextureOptions): RenderTargetTexture {
-        const textureSize = { width, height };
+    protected _createRenderTargetTextureShell(
+        width: number,
+        height: number,
+        multiview: boolean,
+        isTextureArray = false,
+        options?: RenderTargetTextureOptions
+    ): RenderTargetTexture {
+        const textureSize = isTextureArray && !multiview ? { width, height, layers: 1 } : { width, height };
         const renderTargetTexture = multiview
             ? new MultiviewRenderTarget(this._scene, textureSize)
             : new RenderTargetTexture("XR renderTargetTexture", textureSize, this._scene, options);
@@ -100,7 +107,7 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
         if (multiview && colorTexture) {
             colorTexture.isMultiview = true;
         }
-        const renderTargetTexture = this._createRenderTargetTextureShell(width, height, multiview, options);
+        const renderTargetTexture = this._createRenderTargetTextureShell(width, height, multiview, false, options);
         const renderTargetWrapper = renderTargetTexture.renderTarget!;
 
         if (colorTexture) {
