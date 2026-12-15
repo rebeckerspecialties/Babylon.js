@@ -723,7 +723,8 @@ export class UniformBuffer {
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
         const words1 = UniformBuffer._GetWordView(buf1);
         const words2 = UniformBuffer._GetWordView(buf2);
-        for (let i = 0; i < words1.length; ++i) {
+        const wordCount = words1.length;
+        for (let i = 0; i < wordCount; ++i) {
             if (words1[i] !== words2[i]) {
                 return false;
             }
