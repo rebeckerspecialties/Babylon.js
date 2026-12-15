@@ -1595,9 +1595,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const baseRequiredFeatures =
                 deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
             const hasViewInstancing = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing);
-            const requiredFeatures = hasViewInstancing
-                ? Array.from(new Set([...(baseRequiredFeatures ?? []), WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName]))
-                : baseRequiredFeatures;
+            const hasMultisampleArray = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.MultisampleArray);
+            const autoFeatures: GPUFeatureName[] = [];
+            if (hasViewInstancing) {
+                autoFeatures.push(WebGPUConstants.FeatureName.ViewInstancing as GPUFeatureName);
+            }
+            if (hasMultisampleArray) {
+                autoFeatures.push(WebGPUConstants.FeatureName.MultisampleArray as GPUFeatureName);
+            }
+            const requiredFeatures =
+                autoFeatures.length > 0 ? Array.from(new Set([...(baseRequiredFeatures ?? []), ...autoFeatures])) : baseRequiredFeatures;
 
             if (requiredFeatures) {
                 const requestedExtensions = requiredFeatures;
@@ -2439,6 +2446,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             supportOcclusionQuery: typeof BigUint64Array !== "undefined",
             canUseTimestampForTimerQuery: true,
             multiview: (this._deviceEnabledExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing),
+            multiviewMSAA: (this._deviceEnabledExtensions as string[]).includes(WebGPUConstants.FeatureName.MultisampleArray),
             oculusMultiview: false,
             parallelShaderCompile: undefined,
             blendMinMax: true,
