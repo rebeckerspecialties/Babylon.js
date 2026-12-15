@@ -433,7 +433,8 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
 
         // The view a vertex shader renders when a pass draws several views at once (multiview): declared only for a shader reading it,
         // since it is valid in a view-instanced pass only
-        const usesViewIndex = vertexCode.indexOf("vertexInputs.viewIndex") !== -1;
+        const hasCustomViewIndexAttr = this._attributesInputWGSL.some((a) => /\bviewIndex\s*:/.test(a));
+        const usesViewIndex = !hasCustomViewIndexAttr && vertexCode.indexOf("vertexInputs.viewIndex") !== -1;
 
         let vertexInputs = "struct VertexInputs {\n  @builtin(vertex_index) vertexIndex : u32,\n  @builtin(instance_index) instanceIndex : u32,\n";
         if (usesViewIndex) {

@@ -5446,7 +5446,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const useMSAA = sampleCount > 1;
         const isMultiview = !!(rtWrapper.texture?.isMultiview);
         const viewCount = isMultiview ? Math.max(2, rtWrapper.texture?.depth || 2) : 1;
-        this._cacheRenderPipeline.setViewCount(viewCount);
+        this._cacheRenderPipeline?.setViewCount?.(viewCount);
 
         const depthStencilTexture = rtWrapper._depthStencilTexture;
         const gpuDepthStencilWrapper = depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
@@ -5631,7 +5631,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _startMainRenderPass(setClearStates: boolean, clearColor?: Nullable<IColor4Like>, clearDepth?: boolean, clearStencil?: boolean): void {
         this._endCurrentRenderPass();
-        this._cacheRenderPipeline.setViewCount(1);
+        this._cacheRenderPipeline?.setViewCount?.(1);
 
         if (this.useReverseDepthBuffer) {
             this.setDepthFunctionToGreaterOrEqual();
@@ -5734,7 +5734,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         const isMultiview = !!(texture.texture?.isMultiview);
         const viewCount = isMultiview ? Math.max(2, texture.texture?.depth || 2) : 1;
-        this._cacheRenderPipeline.setViewCount(viewCount);
+        this._cacheRenderPipeline?.setViewCount?.(viewCount);
 
         this._rttRenderPassWrapper.colorAttachmentViewDescriptor = {
             label: texture.label ? texture.label + " - Color Attachment View" : "RTT - Color Attachment View",
@@ -5830,7 +5830,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._mrtAttachments = [];
         this._cacheRenderPipeline.setMRT([]);
         this._cacheRenderPipeline.setMRTAttachments(this._mrtAttachments);
-        this._cacheRenderPipeline.setViewCount(1);
+        this._cacheRenderPipeline?.setViewCount?.(1);
     }
 
     /**
