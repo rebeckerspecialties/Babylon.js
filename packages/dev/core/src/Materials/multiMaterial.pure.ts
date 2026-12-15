@@ -55,6 +55,7 @@ export class MultiMaterial extends Material {
 
         this.subMaterials = [] as Material[];
 
+        this._isMultiMaterial = true;
         this._storeEffectOnSubMeshes = true; // multimaterial is considered like a push material
     }
 
