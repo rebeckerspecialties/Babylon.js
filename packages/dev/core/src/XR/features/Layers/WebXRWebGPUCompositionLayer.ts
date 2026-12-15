@@ -87,7 +87,14 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
                 colorTexture,
                 depthStencilTexture,
                 this._depthStencilFormat,
-                this.layerWrapper.isMultiview
+                this.layerWrapper.isMultiview,
+                this._xrSessionManager._takePreparedProjectionRenderer &&
+                    !existingRenderTarget &&
+                    !this.layerWrapper.isMultiview &&
+                    this.layerWrapper.layerType === "XRProjectionLayer" &&
+                    this._xrSessionManager._getBaseLayerWrapper() === this.layerWrapper
+                    ? this._xrSessionManager._takePreparedProjectionRenderer(eye)
+                    : undefined
             );
 
             this._framebufferDimensions = {
