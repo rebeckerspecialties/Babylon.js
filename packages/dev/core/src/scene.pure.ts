@@ -5682,6 +5682,24 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._engine._currentFrameBufferIsDefaultFrameBuffer();
     }
 
+    private _canSkipParentClear(camera: Nullable<Camera>): boolean {
+        if (!camera?.skipUnusedParentFramebufferClear || !this._engine.isWebGPU || this.activeCameras?.length || this.prePass || this._useCurrentFrameBuffer) {
+            return false;
+        }
+
+        const eyes = camera.rigCameras;
+        return (
+            camera.cameraRigMode === Constants.RIG_MODE_CUSTOM &&
+            !camera.outputRenderTarget &&
+            !camera._multiviewTexture &&
+            eyes.length === 2 &&
+            eyes[0] !== eyes[1] &&
+            !!eyes[0].outputRenderTarget?.renderTarget &&
+            !!eyes[1].outputRenderTarget?.renderTarget &&
+            this._engine._currentFrameBufferIsDefaultFrameBuffer()
+        );
+    }
+
     /** @internal */
     public _bindFrameBuffer(camera: Nullable<Camera>, clear = true, outputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined) {
         const effectiveOutput = outputRenderTarget !== undefined ? outputRenderTarget : (camera?.outputRenderTarget ?? null);
@@ -6932,7 +6950,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Clear
-                if (!this.prePass) {
+                if (!this.prePass && !this._canSkipParentClear(this.activeCamera)) {
                     if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
                         // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
                         // it otherwise)
@@ -7010,7 +7028,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._activeIndices.addCount(0, true);
         this._activeParticles.addCount(0, true);
 
-        this._engine.restoreDefaultFramebuffer();
+        this._engine.restoreDefaultFramebuffer(this._canSkipParentClear(this.activeCamera));
 
         if (deferredCameraSelection) {
             this._applyDeferredCameraSelection(deferredCameraSelection);
