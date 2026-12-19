@@ -26,10 +26,10 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	vertexOutputs.position = vec4f(ndcPos, 0.0, 1.0);
 #else
 	vertexOutputs.vUV = vertexInputs.position * madd + madd;
+	vertexOutputs.position =  vec4f(vertexInputs.position, 0.0, 1.0);
+#endif
 #ifdef MULTIVIEW
 	vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
-#endif
-	vertexOutputs.position =  vec4f(vertexInputs.position, 0.0, 1.0);
 #endif
 
 #define CUSTOM_VERTEX_MAIN_END
