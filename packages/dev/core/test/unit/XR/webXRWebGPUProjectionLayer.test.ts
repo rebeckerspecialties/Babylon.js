@@ -205,7 +205,7 @@ describe("WebXRWebGPUProjectionLayer", () => {
         });
 
         it("repoints the wrapped textures instead of rebuilding when the size is unchanged", () => {
-            const provider = createProvider(createSubImage(512, 512));
+            const provider = createProvider(() => createSubImage(512, 512));
             const first = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
             const second = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
 
