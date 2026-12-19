@@ -557,6 +557,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     /**
      * @internal
      */
+    /** @internal */
+    public _isMultiMaterial = false;
+
     public _storeEffectOnSubMeshes = false;
 
     /**
@@ -1292,6 +1295,11 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         Material.OnEventObservable.notifyObservers(this, MaterialPluginEvent.Created);
     }
 
+    /** Whether the WGSL shader declares its material uniforms in a shared buffer. */
+    protected get _useMaterialUniformBufferInWGSL(): boolean {
+        return false;
+    }
+
     /** @internal */
     public _createUniformBuffer() {
         const engine = this.getScene().getEngine();
@@ -1299,8 +1307,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._uniformBuffer?.dispose();
 
         if (engine.isWebGPU && !this._forceGLSL) {
-            // Switch main UBO to non UBO to connect to leftovers UBO in webgpu
-            this._uniformBuffer = new UniformBuffer(engine, undefined, undefined, this.name, true);
+            // Shaders without explicitly owned uniforms still forward their values to the effect's leftover buffer.
+            this._uniformBuffer = new UniformBuffer(engine, undefined, undefined, this.name, !this._useMaterialUniformBufferInWGSL);
             this._shaderLanguage = ShaderLanguage.WGSL;
         } else {
             this._uniformBuffer = new UniformBuffer(this._scene.getEngine(), undefined, undefined, this.name);
@@ -1514,8 +1522,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @returns a boolean specifying if alpha blending is needed for the mesh
      */
     public needAlphaBlendingForMesh(mesh: AbstractMesh): boolean {
-        if (this._hasTransparencyMode) {
-            return this._transparencyModeIsBlend;
+        if (this._transparencyMode != null) {
+            return this._transparencyMode === Material.MATERIAL_ALPHABLEND || this._transparencyMode === Material.MATERIAL_ALPHATESTANDBLEND;
         }
 
         if (mesh.visibility < 1.0) {
@@ -1535,8 +1543,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @deprecated Please use needAlphaTestingForMesh instead
      */
     public needAlphaTesting(): boolean {
-        if (this._hasTransparencyMode) {
-            return this._transparencyModeIsTest;
+        if (this._transparencyMode != null) {
+            return this._transparencyMode === Material.MATERIAL_ALPHATEST || this._transparencyMode === Material.MATERIAL_ALPHATESTANDBLEND;
         }
 
         return false;
@@ -1676,11 +1684,11 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._scene
             .getEngine()
             .setState(
-                this.backFaceCulling,
+                this._backFaceCulling,
                 this.zOffset,
                 false,
                 reverse,
-                this._scene._mirroredCameraPosition ? !this.cullBackFaces : this.cullBackFaces,
+                this._scene._mirroredCameraPosition ? !this._cullBackFaces : this._cullBackFaces,
                 this.stencil,
                 this.zOffsetUnits
             );

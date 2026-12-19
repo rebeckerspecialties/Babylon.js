@@ -3,10 +3,12 @@ import { type Camera } from "../Cameras/camera.pure";
 import { type Engine } from "../Engines/engine.pure";
 import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
 import { type WebGLRenderTargetWrapper } from "../Engines/WebGL/webGLRenderTargetWrapper";
+import { type WebGPURenderTargetWrapper } from "../Engines/WebGPU/webgpuRenderTargetWrapper";
 import { type Effect } from "../Materials/effect.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type PrePassRenderTarget } from "../Materials/Textures/prePassRenderTarget";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
+import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { type Observer } from "../Misc/observable";
 import { Constants } from "../Engines/constants";
 import { EffectRenderer, EffectWrapper } from "../Materials/effectRenderer.pure";
@@ -17,8 +19,11 @@ import { PostProcess } from "./postProcess.pure";
  */
 class ThinMultiviewLayerPostProcess extends EffectWrapper {
     protected override _gatherImports(useWebGPU: boolean, list: Promise<any>[]) {
-        // multiview is a WebGL feature
-        list.push(Promise.all([import("../Shaders/vrMultiviewToSingleview.fragment")]));
+        if (useWebGPU) {
+            list.push(Promise.all([import("../ShadersWGSL/vrMultiviewToSingleview.fragment")]));
+        } else {
+            list.push(Promise.all([import("../Shaders/vrMultiviewToSingleview.fragment")]));
+        }
         super._gatherImports(useWebGPU, list);
     }
 
@@ -35,6 +40,7 @@ class ThinMultiviewLayerPostProcess extends EffectWrapper {
             fragmentShader: "vrMultiviewToSingleview",
             uniforms: ["imageIndex"],
             samplers: ["multiviewSampler"],
+            shaderLanguage: engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
         });
     }
 }
@@ -44,8 +50,11 @@ class ThinMultiviewLayerPostProcess extends EffectWrapper {
  */
 class ThinMultiviewEyesOutput extends EffectWrapper {
     protected override _gatherImports(useWebGPU: boolean, list: Promise<any>[]) {
-        // multiview is a WebGL feature
-        list.push(Promise.all([import("../Shaders/multiviewEyesOutput.vertex"), import("../Shaders/multiviewEyesOutput.fragment")]));
+        if (useWebGPU) {
+            list.push(Promise.all([import("../ShadersWGSL/multiviewEyesOutput.vertex"), import("../ShadersWGSL/multiviewEyesOutput.fragment")]));
+        } else {
+            list.push(Promise.all([import("../Shaders/multiviewEyesOutput.vertex"), import("../Shaders/multiviewEyesOutput.fragment")]));
+        }
         super._gatherImports(useWebGPU, list);
     }
 
@@ -62,6 +71,7 @@ class ThinMultiviewEyesOutput extends EffectWrapper {
             fragmentShader: "multiviewEyesOutput",
             samplers: ["eyesSampler"],
             defines: "#define MULTIVIEW",
+            shaderLanguage: engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
         });
     }
 }
@@ -91,6 +101,7 @@ export class MultiviewPostProcessing {
     private _borrowedDepthStencilArray: Nullable<WebGLTexture> = null;
     // the scene prepass target selected for the camera in prepare(), used for sizing, eye copies and resolve suppression
     private _prePassTarget: Nullable<PrePassRenderTarget> = null;
+    private _borrowedWebGPUDepthStencil: Nullable<InternalTexture> = null;
     // the textures of the prepass the layers of the eyes are copied to, when the scene renders the prepass
     private readonly _prePassTextures: InternalTexture[] = [];
     // the views of the eyes after their post-processes, the target of the last pass of each eye: they are drawn into the output of the camera
@@ -175,7 +186,8 @@ export class MultiviewPostProcessing {
         }
 
         const engine = scene.getEngine() as Engine;
-        if (!this._getLayerPostProcess(engine).isReady() || !this._getEyesOutput(engine).isReady()) {
+        const directToOutput = engine.isWebGPU && !!output.texture?.is2DArray && !output.texture._useSRGBBuffer;
+        if (!this._getLayerPostProcess(engine).isReady() || (!directToOutput && !this._getEyesOutput(engine).isReady())) {
             // until it can read the views of the eyes, the eyes render without post-processes
             return false;
         }
@@ -200,17 +212,34 @@ export class MultiviewPostProcessing {
                 key += `${texture.type},${texture.format},${texture._useSRGBBuffer};`;
             }
         } else {
+            const ppOptions = firstPostProcess._options;
+            if (typeof ppOptions === "number" && ppOptions > 0) {
+                width = Math.max(1, Math.floor(output.width * ppOptions));
+                height = Math.max(1, Math.floor(output.height * ppOptions));
+            } else if (ppOptions && typeof ppOptions === "object" && ppOptions.width && ppOptions.height) {
+                width = Math.max(1, Math.floor(ppOptions.width));
+                height = Math.max(1, Math.floor(ppOptions.height));
+            }
             key = `${firstPostProcess._textureType},${firstPostProcess._textureFormat},false;`;
         }
-        // The multisampling of the output, which the views would have without post-processes, or more when the prepass asks for it. The
-        // textures of the prepass get the output's too: on Quest (Adreno, OCULUS_multiview), drawing the scene into the prepass's texture
-        // arrays without multisampling makes the context lost, with a multisampled output.
-        const samples = prePassTarget ? Math.max(prePassTarget.samples, output.samples) : output.samples;
+        // The multisampling of the output, which the views would have without post-processes, or more when the prepass or first
+        // post-process asks for it. On WebGPU, multisampled 2-layer arrays require the `multisample-array` feature. On Quest WebGL
+        // (Adreno, OCULUS_multiview), drawing the scene into the prepass's texture arrays without multisampling makes the context lost.
+        const isWebGPU = engine.isWebGPU;
+        const requestedSamples = prePassTarget ? Math.max(prePassTarget.samples, output.samples) : Math.max(firstPostProcess.samples, output.samples);
+        const caps = engine.getCaps();
+        const samples = isWebGPU ? (caps.multiviewMSAA ? Math.min(requestedSamples, caps.maxMSAASamples || 1) : 1) : requestedSamples;
         // The depth of the views goes to the output of the camera, as without post-processes (the compositor of a WebXR session can use it),
         // when it is rendered with the output's multisampling: the depth of a WebXR layer is attached with it (OCULUS_multiview), and a
         // multiview framebuffer attaching it without it makes the context lost on Quest
-        const outputDepthStencil = output.width === width && output.height === height && samples === output.samples ? (output._depthStencilTextureArray ?? null) : null;
-        key = `${width}x${height};${!outputDepthStencil};${key}`;
+        const outputDepthStencil = isWebGPU
+            ? null
+            : output.width === width && output.height === height && samples === output.samples
+              ? (output._depthStencilTextureArray ?? null)
+              : null;
+        const outputWebGPUDepthStencil =
+            isWebGPU && output.width === width && output.height === height && samples === output.samples ? (output._depthStencilTexture ?? null) : null;
+        key = `${width}x${height};${samples};${isWebGPU ? !outputWebGPUDepthStencil : !outputDepthStencil};${key}`;
 
         if (key !== this._sceneTargetKey) {
             this._releaseTargets();
@@ -234,14 +263,56 @@ export class MultiviewPostProcessing {
                     )
                 );
             }
-            const colorArrays = this._sceneColors.map((sceneColor) => sceneColor.texture?._hardwareTexture?.underlyingResource as WebGLTexture);
-            const sceneTarget = engine.createMultiviewRenderTargetTexture(width, height, colorArrays[0], outputDepthStencil ?? undefined) as WebGLRenderTargetWrapper;
-            if (colorArrays.length > 1) {
-                sceneTarget._colorTextureArrays = colorArrays;
+            if (isWebGPU) {
+                const colorInternals = this._sceneColors.map((sceneColor) => sceneColor.texture!);
+                colorInternals[0].isMultiview = true;
+                colorInternals[0].is2DArray = true;
+                colorInternals[0].depth = 2;
+                let sceneTarget: WebGPURenderTargetWrapper;
+                if (colorInternals.length > 1) {
+                    sceneTarget = engine._createHardwareRenderTargetWrapper(true, false, { width, height, layers: 2 }) as WebGPURenderTargetWrapper;
+                    sceneTarget.label = `${camera.name} (multiview scene MRT)`;
+                    sceneTarget._samples = samples;
+                    sceneTarget.setTextures(colorInternals);
+                    const attachmentIndices = colorInternals.map((_, idx) => idx + 1);
+                    sceneTarget._attachments = attachmentIndices;
+                    sceneTarget._defaultAttachments = attachmentIndices;
+                    if (outputWebGPUDepthStencil) {
+                        sceneTarget.setDepthStencilTexture(outputWebGPUDepthStencil, false);
+                    } else {
+                        // Keep the underlying depth texture at 1 sample (depth24plus-stencil8) so WebGPUEngine allocates
+                        // a 2-layer multisampled depth attachment on demand via getMSAATexture without attempting single-layer
+                        // R32Float depth resolve.
+                        sceneTarget.createDepthStencilTexture(0, false, true, 1, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, `${camera.name} (multiview depth)`);
+                    }
+                } else {
+                    sceneTarget = (engine as unknown as {
+                        createMultiviewRenderTargetTexture(
+                            w: number,
+                            h: number,
+                            color?: InternalTexture,
+                            depth?: InternalTexture
+                        ): WebGPURenderTargetWrapper;
+                    }).createMultiviewRenderTargetTexture(width, height, colorInternals[0], outputWebGPUDepthStencil ?? undefined);
+                }
+                this._sceneTarget = sceneTarget;
+                this._borrowedWebGPUDepthStencil = outputWebGPUDepthStencil;
+            } else {
+                const colorArrays = this._sceneColors.map((sceneColor) => sceneColor.texture?._hardwareTexture?.underlyingResource as WebGLTexture);
+                const sceneTarget = engine.createMultiviewRenderTargetTexture(width, height, colorArrays[0], outputDepthStencil ?? undefined) as WebGLRenderTargetWrapper;
+                if (colorArrays.length > 1) {
+                    sceneTarget._colorTextureArrays = colorArrays;
+                }
+                this._sceneTarget = sceneTarget;
+                this._borrowedColorArray = colorArrays[0] ?? null;
+                this._borrowedDepthStencilArray = outputDepthStencil;
             }
-            this._sceneTarget = sceneTarget;
-            this._borrowedColorArray = colorArrays[0] ?? null;
-            this._borrowedDepthStencilArray = outputDepthStencil;
+        } else if (isWebGPU && outputWebGPUDepthStencil) {
+            // Borrowed from the WebXR projection layer swap chain: never dispose it when re-binding across frames.
+            if (this._sceneTarget!._depthStencilTexture !== outputWebGPUDepthStencil) {
+                this._sceneTarget!.setDepthStencilTexture(outputWebGPUDepthStencil, false);
+            }
+            this._borrowedWebGPUDepthStencil = outputWebGPUDepthStencil;
         } else if (outputDepthStencil) {
             // the output of a WebXR session can change in every frame (a swap chain)
             (this._sceneTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray = outputDepthStencil;
@@ -287,6 +358,7 @@ export class MultiviewPostProcessing {
                 uniforms: ["imageIndex"],
                 samplers: ["multiviewSampler"],
                 effectWrapper: new ThinMultiviewLayerPostProcess(engine),
+                shaderLanguage: engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
             });
             // it samples the scene target, not an input texture of its own
             postProcess.externalTextureSamplerBinding = true;
@@ -317,7 +389,8 @@ export class MultiviewPostProcessing {
         const scene = camera.getScene();
         const engine = scene.getEngine() as Engine;
         const manager = scene.postProcessManager;
-        const eyeOutputs = this._getEyeOutputs(engine, output);
+        const directToOutput = engine.isWebGPU && !!output.texture?.is2DArray && !output.texture._useSRGBBuffer;
+        const eyeOutputs = directToOutput ? output : this._getEyeOutputs(engine, output);
         const eyes = camera._rigCameras;
         // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
         const eyeTargetTextures = scene._eyeTargetTextures;
@@ -328,11 +401,42 @@ export class MultiviewPostProcessing {
         if (prePassTarget) {
             prePassTarget.disableAutomaticMSAAResolve = true;
         }
+        const savedOutputSamples = output._samples;
+        const savedOutputMultiview = output.texture?.isMultiview ?? false;
+        if (directToOutput) {
+            // The scene already rendered with MSAA into _sceneTarget; per-eye post-process final output writes
+            // directly into each slice of the WebGPU 2D-array XR layer without redundant MSAA attachments or blit.
+            output._samples = 1;
+            output.texture!.isMultiview = false;
+        }
 
+        if (engine.isWebGPU && this._sceneTarget && this._sceneTarget.samples > 1) {
+            // End the multiview scene pass now and discard its private MSAA color and depth attachments
+            // (resolved color is already in _sceneColors[0], avoiding costly tile-buffer writes on mobile GPUs).
+            engine.unBindFramebuffer(this._sceneTarget, true);
+            const renderEncoder = (engine as unknown as { _renderEncoder?: { _discardResolvedMSAA?: (c: unknown, d: unknown, r: unknown) => boolean } })._renderEncoder;
+            if (typeof renderEncoder?._discardResolvedMSAA === "function") {
+                const colorHw = this._sceneTarget.texture?._hardwareTexture as { underlyingResource?: unknown; _getExistingMSAATexture?: (i?: number) => unknown } | undefined;
+                const depthHw = this._sceneTarget._depthStencilTexture?._hardwareTexture as { _getExistingMSAATexture?: (i?: number) => unknown } | undefined;
+                const msaaColor = colorHw?._getExistingMSAATexture?.(0);
+                const msaaDepth = depthHw?._getExistingMSAATexture?.(0);
+                if (msaaColor && msaaDepth && colorHw?.underlyingResource) {
+                    renderEncoder._discardResolvedMSAA(msaaColor, msaaDepth, colorHw.underlyingResource);
+                }
+            }
+        }
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
                 const eyeCamera = eyes[eye];
                 const postProcesses = this._getEyePostProcesses(eyeCamera);
+                const firstPostProcess = !prePassRenderer && postProcesses.length > 0 ? postProcesses[0] : null;
+                const firstPostProcessInternal = firstPostProcess as unknown as { _samples: number } | null;
+                const savedFirstSamples = firstPostProcessInternal ? firstPostProcessInternal._samples : 1;
+                if (firstPostProcessInternal && savedFirstSamples > 1) {
+                    // _sceneTarget already rendered and resolved MSAA for both eyes; avoid allocating a second
+                    // multisampled inputTexture just to hold the already-resolved eye slice.
+                    firstPostProcessInternal._samples = 1;
+                }
                 // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
                 scene._activeCamera = eyeCamera;
                 scene.updateTransformMatrix();
@@ -344,35 +448,63 @@ export class MultiviewPostProcessing {
                 // the layer of the eye is presented only if every pass of the eye wrote its output in this frame: a post-process whose shader
                 // compiles (an effect enabled while the session runs, for e.g.) skips its draw, which would present the cleared or stale layer
                 let written: boolean;
-                if (prePassRenderer && prePassRenderTarget) {
-                    // The prepass of the eye, then the post-processes of the prepass (its composition), with a destination of the eye: the
-                    // input of the first post-process of the eye, or the layer of the eye when it has none (the eyes can have different
-                    // chains, and the camera none). Without destination of the eye they would write the canvas.
-                    if (prePassRenderer.enabled && prePassRenderTarget.enabled && prePassRenderTarget.renderTarget) {
-                        engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
-                        written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye, prePassRenderTarget);
+                try {
+                    if (prePassRenderer && prePassRenderTarget) {
+                        // The prepass of the eye, then the post-processes of the prepass (its composition), with a destination of the eye: the
+                        // input of the first post-process of the eye, or the layer of the eye when it has none (the eyes can have different
+                        // chains, and the camera none). Without destination of the eye they would write the canvas.
+                        if (prePassRenderer.enabled && prePassRenderTarget.enabled && prePassRenderTarget.renderTarget) {
+                            engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
+                            written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye, prePassRenderTarget);
+                        } else {
+                            written = false;
+                        }
                     } else {
-                        written = false;
+                        written = manager._prepareFrame(output.texture, postProcesses);
+                        if (written) {
+                            const firstInput = firstPostProcess?.inputTexture;
+                            const sceneColor = this._sceneColors[0];
+                            if (
+                                engine.isWebGPU &&
+                                firstInput?.texture &&
+                                sceneColor?.texture &&
+                                firstInput.width === sceneColor.width &&
+                                firstInput.height === sceneColor.height &&
+                                firstInput.texture.format === sceneColor.texture.format &&
+                                firstInput.texture.type === sceneColor.texture.type &&
+                                typeof (engine as any)._copyMultiviewLayer === "function"
+                            ) {
+                                // Fast GPU texture copy of the resolved eye slice instead of a fullscreen shader pass.
+                                engine._copyMultiviewLayer([sceneColor], eye, [firstInput.texture]);
+                                engine.unBindFramebuffer(firstInput, true);
+                            } else {
+                                // the input of the first post-process is bound: it receives the view of the eye
+                                this._layer = eye;
+                                manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
+                            }
+                        }
                     }
-                } else {
-                    written = manager._prepareFrame(output.texture, postProcesses);
-                    if (written) {
-                        // the input of the first post-process is bound: it receives the view of the eye
+                    if (postProcesses.length > 0 || !prePassRenderer) {
+                        written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
+                    }
+                    if (!written) {
+                        // the view of the eye without its post-processes (the color the scene rendered), until they all run
+                        engine.bindFramebuffer(eyeOutputs, 0, undefined, undefined, false, 0, eye);
                         this._layer = eye;
                         manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                     }
-                }
-                if (postProcesses.length > 0 || !prePassRenderer) {
-                    written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
-                }
-                if (!written) {
-                    // the view of the eye without its post-processes (the color the scene rendered), until they all run
-                    engine.bindFramebuffer(eyeOutputs, 0, undefined, undefined, false, 0, eye);
-                    this._layer = eye;
-                    manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
+                } finally {
+                    if (firstPostProcessInternal && savedFirstSamples > 1) {
+                        firstPostProcessInternal._samples = savedFirstSamples;
+                    }
                 }
             }
         } finally {
+            if (directToOutput) {
+                output._samples = savedOutputSamples;
+                output.texture!.isMultiview = savedOutputMultiview;
+                engine.unBindFramebuffer(output, true);
+            }
             if (prePassTarget) {
                 prePassTarget.disableAutomaticMSAAResolve = !prePassAutomaticResolve;
             }
@@ -383,16 +515,26 @@ export class MultiviewPostProcessing {
             scene.updateTransformMatrix();
         }
 
+        if (directToOutput) {
+            return;
+        }
+
         // both eyes into the output of the camera, in its viewport
         const effectRenderer = this._effectRenderer!;
         const eyesOutput = this._eyesOutput!;
+        const previousAlphaMode = engine.getAlphaMode();
         effectRenderer.saveStates();
+        try {
+            engine.setAlphaMode(Constants.ALPHA_DISABLE);
         engine.bindMultiviewFramebuffer(output);
         engine.setViewport(camera.viewport);
         effectRenderer.applyEffectWrapper(eyesOutput);
         eyesOutput.effect._bindTexture("eyesSampler", eyeOutputs.texture);
         effectRenderer.draw();
+        } finally {
+            engine.setAlphaMode(previousAlphaMode);
         effectRenderer.restoreStates();
+    }
     }
 
     // The texture array the post-processes of each eye end in: the size of the output, 8 bits (half float for an sRGB output, which the last
@@ -421,20 +563,32 @@ export class MultiviewPostProcessing {
 
     private _releaseTargets(): void {
         if (this._sceneTarget) {
-            const sceneTarget = this._sceneTarget as WebGLRenderTargetWrapper;
-            // the framebuffer deletes the arrays it owns, not the ones it borrows (see _borrowedColorArray): after a context loss, it was
-            // rebuilt with arrays of its own
-            if (sceneTarget._colorTextureArray === this._borrowedColorArray) {
-                sceneTarget._colorTextureArray = null;
+            const engine = this._camera.getScene().getEngine();
+            if (engine.isWebGPU) {
+                // Color attachments are owned by _sceneColors and depth may be borrowed from the XR output layer.
+                this._sceneTarget.setTextures(null);
+                if (this._borrowedWebGPUDepthStencil && this._sceneTarget._depthStencilTexture === this._borrowedWebGPUDepthStencil) {
+                    this._sceneTarget._depthStencilTexture = null;
+                }
+                this._sceneTarget.dispose();
+                this._sceneTarget = null;
+                this._borrowedWebGPUDepthStencil = null;
+            } else {
+                const sceneTarget = this._sceneTarget as WebGLRenderTargetWrapper;
+                // the framebuffer deletes the arrays it owns, not the ones it borrows (see _borrowedColorArray): after a context loss, it was
+                // rebuilt with arrays of its own
+                if (sceneTarget._colorTextureArray === this._borrowedColorArray) {
+                    sceneTarget._colorTextureArray = null;
+                }
+                if (this._borrowedDepthStencilArray && sceneTarget._depthStencilTextureArray === this._borrowedDepthStencilArray) {
+                    sceneTarget._depthStencilTextureArray = null;
+                }
+                // (the color arrays of the other attachments are the scene colors', which the framebuffer never deletes)
+                sceneTarget._colorTextureArrays = null;
+                sceneTarget.dispose();
+                this._sceneTarget = null;
+                this._borrowedColorArray = this._borrowedDepthStencilArray = null;
             }
-            if (this._borrowedDepthStencilArray && sceneTarget._depthStencilTextureArray === this._borrowedDepthStencilArray) {
-                sceneTarget._depthStencilTextureArray = null;
-            }
-            // (the color arrays of the other attachments are the scene colors', which the framebuffer never deletes)
-            sceneTarget._colorTextureArrays = null;
-            sceneTarget.dispose();
-            this._sceneTarget = null;
-            this._borrowedColorArray = this._borrowedDepthStencilArray = null;
         }
         for (const sceneColor of this._sceneColors) {
             sceneColor.dispose();

@@ -46,6 +46,10 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setMRTAttachments(attachments);
     }
 
+    public setViewCount(viewCount: number): void {
+        this._cacheRenderPipeline.setViewCount(viewCount);
+    }
+
     constructor(device: GPUDevice, engine: WebGPUEngine, emptyVertexBuffer: VertexBuffer) {
         this._device = device;
         this._engine = engine;
@@ -54,7 +58,20 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setDepthTestEnabled(false);
         this._cacheRenderPipeline.setStencilReadMask(0xff);
 
-        this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, ShaderLanguage.WGSL);
+        // Construct an uncached Effect owned solely by this clear quad without consulting or mutating
+        // `_compiledEffects`, so public effects with the same shader name stay isolated and `_rebuildEffects()`
+        // does not double-rebuild the clear quad during recovery.
+        this._effect = engine._createUncachedEffect("clearQuad", {
+            attributes: [],
+            uniformsNames: ["color", "depthValue"],
+            uniformBuffersNames: [],
+            samplers: [],
+            defines: "",
+            fallbacks: null,
+            onCompiled: null,
+            onError: null,
+            shaderLanguage: ShaderLanguage.WGSL,
+        });
     }
 
     public async whenReadyAsync(): Promise<void> {
@@ -102,15 +119,19 @@ export class WebGPUClearQuad {
             }
 
             const depthStencilFormatIndex = renderableTextureFormatToIndex[this._depthTextureFormat ?? 0];
+            const viewCount = this._cacheRenderPipeline.viewCount;
+            const effectiveSampleCount = WebGPUTextureHelper.GetSample(sampleCount);
 
-            this._keyTemp[idx] =
+            this._keyTemp[idx++] =
                 (clearColor ? clearColor.r + clearColor.g * 256 + clearColor.b * 256 * 256 + clearColor.a * 256 * 256 * 256 : 0) +
                 (clearDepth ? 2 ** 32 : 0) +
                 (clearStencil ? 2 ** 33 : 0) +
                 (this._engine.useReverseDepthBuffer ? 2 ** 34 : 0) +
                 (isRTTPass ? 2 ** 35 : 0) +
-                (sampleCount > 1 ? 2 ** 36 : 0) +
+                (effectiveSampleCount > 1 ? 2 ** 36 : 0) +
                 depthStencilFormatIndex * 2 ** 37;
+            this._keyTemp[idx++] = effectiveSampleCount;
+            this._keyTemp[idx] = viewCount;
 
             bundleKey = this._keyTemp.join("_");
             bundle = this._bundleCache[bundleKey];
@@ -119,12 +140,16 @@ export class WebGPUClearQuad {
                 return bundle;
             }
 
-            renderPass2 = this._device.createRenderBundleEncoder({
+            const bundleDescriptor: GPURenderBundleEncoderDescriptor = {
                 label: "clearQuadRenderBundle",
                 colorFormats: this._cacheRenderPipeline.colorFormats,
                 depthStencilFormat: this._depthTextureFormat,
-                sampleCount: WebGPUTextureHelper.GetSample(sampleCount),
-            });
+                sampleCount: effectiveSampleCount,
+            };
+            if (viewCount > 1) {
+                (bundleDescriptor as { viewCount?: number }).viewCount = viewCount;
+            }
+            renderPass2 = this._device.createRenderBundleEncoder(bundleDescriptor);
         }
 
         this._cacheRenderPipeline.setDepthWriteEnabled(!!clearDepth);
@@ -208,5 +233,23 @@ export class WebGPUClearQuad {
         }
 
         return bundle;
+    }
+
+    /**
+     * Releases the clear quad's compiled effect and caches so a new device does not reuse resources owned by an abandoned device.
+     */
+    public dispose(): void {
+        if (this._effect) {
+            if (this._effect.isDisposed) {
+                // `releaseEffects()` marks effects disposed while keeping pipeline resources alive during cache flush;
+                // release the pipeline context now that this clear quad is actually being torn down.
+                this._engine._releaseEffect(this._effect);
+            } else {
+                this._effect.dispose(true);
+            }
+            this._effect = null as any;
+        }
+        this._bindGroups = {};
+        this._bundleCache = {};
     }
 }

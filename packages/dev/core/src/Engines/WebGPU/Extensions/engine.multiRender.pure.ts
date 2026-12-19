@@ -78,6 +78,7 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         let labels: string[] = [];
         let creationFlags: number[] = [];
         let dontCreateTextures = false;
+        let isMultiview = false;
 
         const rtWrapper = this._createHardwareRenderTargetWrapper(true, false, size) as WebGPURenderTargetWrapper;
 
@@ -100,6 +101,7 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
             creationFlags = options.creationFlags || creationFlags;
             samples = options.samples ?? samples;
             dontCreateTextures = options.dontCreateTextures ?? false;
+            isMultiview = options.isMultiview ?? false;
         }
 
         const width = (<{ width: number; height: number }>size).width ?? <number>size;
@@ -187,6 +189,7 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
             texture.height = height;
             texture.isReady = true;
             texture.samples = 1;
+            texture.isMultiview = isMultiview;
             texture.generateMipMaps = generateMipMaps;
             texture.samplingMode = samplingMode;
             texture.type = type;

@@ -3184,6 +3184,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._projectionUpdateFlag = -1;
     }
 
+    /** @internal */
+    public _setMultiviewSceneUniformBuffer(ubo: Nullable<UniformBuffer>): void {
+        this._multiviewSceneUbo = ubo;
+        this._viewUpdateFlag = -1;
+        this._projectionUpdateFlag = -1;
+        this._viewUpdateFlagR = -1;
+        this._projectionUpdateFlagR = -1;
+    }
+
     private _floatingOriginScene: Scene | undefined = undefined;
     /**
      * True if floatingOriginMode was passed to engine or this scene creation otions.
@@ -5682,6 +5691,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._engine._currentFrameBufferIsDefaultFrameBuffer();
     }
 
+    private _canSkipParentClear(camera: Nullable<Camera>): boolean {
+        if (!camera?.skipUnusedParentFramebufferClear || !this._engine.isWebGPU || this.activeCameras?.length || this.prePass || this._useCurrentFrameBuffer) {
+            return false;
+        }
+
+        if (camera.cameraRigMode !== Constants.RIG_MODE_CUSTOM || camera._multiviewTexture || !this._engine._currentFrameBufferIsDefaultFrameBuffer()) {
+            return false;
+        }
+
+        if (camera._renderingMultiview && camera.outputRenderTarget?.renderTarget) {
+            return true;
+        }
+
+        const eyes = camera.rigCameras;
+        return !camera.outputRenderTarget && eyes.length === 2 && eyes[0] !== eyes[1] && !!eyes[0].outputRenderTarget?.renderTarget && !!eyes[1].outputRenderTarget?.renderTarget;
+    }
+
     /** @internal */
     public _bindFrameBuffer(camera: Nullable<Camera>, clear = true, outputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined) {
         const effectiveOutput = outputRenderTarget !== undefined ? outputRenderTarget : (camera?.outputRenderTarget ?? null);
@@ -5742,7 +5768,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // we assume the framebuffer currently bound is the right one
         if (camera && camera._multiviewTexture) {
             // no clearing
-        } else if (camera && effectiveOutput && !camera._renderingMultiview) {
+        } else if (
+            camera &&
+            effectiveOutput &&
+            (!camera._renderingMultiview || (!this._engine._currentFrameBufferIsDefaultFrameBuffer() && effectiveOutput.onClearObservable.hasObservers()))
+        ) {
             const rtt = effectiveOutput;
             const renderTarget = rtt.renderTarget;
             const prepared = this._preparedCameraRenderTargets.get(rtt);
@@ -6932,7 +6962,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Clear
-                if (!this.prePass) {
+                if (!this.prePass && !this._canSkipParentClear(this.activeCamera)) {
                     if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
                         // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
                         // it otherwise)
@@ -7010,7 +7040,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._activeIndices.addCount(0, true);
         this._activeParticles.addCount(0, true);
 
-        this._engine.restoreDefaultFramebuffer();
+        this._engine.restoreDefaultFramebuffer(this._canSkipParentClear(this.activeCamera));
 
         if (deferredCameraSelection) {
             this._applyDeferredCameraSelection(deferredCameraSelection);
@@ -7130,6 +7160,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         this.detachControl();
+        this._inputManager._clearSimulatedPresses();
 
         // Detach cameras
         const canvas = this._engine.getInputElement?.();

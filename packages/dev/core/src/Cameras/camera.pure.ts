@@ -397,6 +397,12 @@ export class Camera extends Node {
     public outputRenderTarget: Nullable<RenderTargetTexture> = null;
 
     /**
+     * Allows a projection-only stereo rig to leave the default framebuffer untouched.
+     * Leave false when presenting, mirroring or reading the canvas.
+     */
+    public skipUnusedParentFramebufferClear = false;
+
+    /**
      * Observable triggered when the camera view matrix has changed.
      * Beware of reentrance! Some methods like Camera.getViewMatrix and Camera.getWorldMatrix can trigger the onViewMatrixChangedObservable
      * observable, so using them inside an observer will require additional logic to avoid a stack overflow error.

@@ -665,6 +665,7 @@ export class UniformBuffer {
         if (this._trackUBOsInFrame) {
             this._buffers.push([this._buffer, this._engine._features.checkUbosContentBeforeUpload ? this._bufferData.slice() : undefined]);
             this._bufferIndex = this._buffers.length - 1;
+            this._slotGeneration[this._bufferIndex] = this._dataGeneration;
             this._createBufferOnWrite = false;
         }
     }
@@ -722,7 +723,8 @@ export class UniformBuffer {
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
         const words1 = UniformBuffer._GetWordView(buf1);
         const words2 = UniformBuffer._GetWordView(buf2);
-        for (let i = 0; i < words1.length; ++i) {
+        const wordCount = words1.length;
+        for (let i = 0; i < wordCount; ++i) {
             if (words1[i] !== words2[i]) {
                 return false;
             }
@@ -774,7 +776,8 @@ export class UniformBuffer {
             return;
         }
 
-        if (!this._dynamic && !this._needSync) {
+        if (!this._dynamic && (!this._needSync || (this._trackUBOsInFrame && this._slotGeneration[this._bufferIndex] === this._dataGeneration))) {
+            this._needSync = false;
             this._createBufferOnWrite = this._trackUBOsInFrame;
             return;
         }
@@ -784,6 +787,7 @@ export class UniformBuffer {
         const currentShadow = this._buffers && this._bufferIndex >= 0 ? this._buffers[this._bufferIndex]?.[1] : undefined;
         if (currentShadow) {
             if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow)) {
+                this._slotGeneration[this._bufferIndex] = this._dataGeneration;
                 this._needSync = false;
                 this._createBufferOnWrite = this._trackUBOsInFrame;
                 return;
@@ -794,6 +798,10 @@ export class UniformBuffer {
         this._bufferUpdatedLastFrame = true;
 
         this._engine.updateUniformBuffer(this._buffer, this._bufferData);
+
+        if (this._trackUBOsInFrame) {
+            this._slotGeneration[this._bufferIndex] = this._dataGeneration;
+        }
 
         this._needSync = false;
         this._createBufferOnWrite = this._trackUBOsInFrame;
