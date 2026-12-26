@@ -378,6 +378,23 @@ describe("WebGPUCacheRenderPipeline", () => {
             expect(new Set([p1, p2, p3, p4, p5]).size).toBe(5);
             expect(device.createRenderPipeline).toHaveBeenCalledTimes(5);
         });
+
+        it("distinguishes viewCount changes while keeping rasterizationState within 30-bit Smi bounds", () => {
+            cache.setViewCount(1);
+            const mono = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 4, 0xffffffff >>> 0);
+
+            cache.setViewCount(2);
+            const stereo = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 4, 0xffffffff >>> 0);
+
+            expect(stereo).not.toBe(mono);
+            for (const path of WebGPUCacheRenderPipelineTree.GetPipelines()) {
+                for (const word of path) {
+                    expect(Number.isInteger(word)).toBe(true);
+                    expect(word).toBeGreaterThanOrEqual(-0x40000000);
+                    expect(word).toBeLessThanOrEqual(0x3fffffff);
+                }
+            }
+        });
     });
 
     describe("ReleaseEffect", () => {
