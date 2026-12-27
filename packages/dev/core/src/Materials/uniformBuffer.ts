@@ -726,8 +726,14 @@ export class UniformBuffer {
     // Compares the packed 32-bit words, not their float values: integer uniforms share the float storage, and as floats
     // 0x80000000 (-0) equals 0 while words that are NaN (e.g. -1) never equal themselves.
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array, cachedWords1?: Uint32Array, cachedWords2?: Uint32Array): boolean {
-        const words1 = cachedWords1 && cachedWords1.buffer === buf1.buffer && cachedWords1.byteOffset === buf1.byteOffset ? cachedWords1 : UniformBuffer._GetWordView(buf1);
-        const words2 = cachedWords2 && cachedWords2.buffer === buf2.buffer && cachedWords2.byteOffset === buf2.byteOffset ? cachedWords2 : UniformBuffer._GetWordView(buf2);
+        const words1 =
+            cachedWords1 && cachedWords1.buffer === buf1.buffer && cachedWords1.byteOffset === buf1.byteOffset && cachedWords1.length === buf1.length
+                ? cachedWords1
+                : UniformBuffer._GetWordView(buf1);
+        const words2 =
+            cachedWords2 && cachedWords2.buffer === buf2.buffer && cachedWords2.byteOffset === buf2.byteOffset && cachedWords2.length === buf2.length
+                ? cachedWords2
+                : UniformBuffer._GetWordView(buf2);
         const wordCount = words1.length;
         for (let i = 0; i < wordCount; ++i) {
             if (words1[i] !== words2[i]) {
@@ -1652,6 +1658,7 @@ export class UniformBuffer {
                 this._engine._releaseBuffer(buffer);
             }
             this._buffers = [];
+            this._bufferWordViews = [];
             this._buffer = null;
             this._bufferIndex = -1;
         } else if (this._buffer && this._engine._releaseBuffer(this._buffer)) {

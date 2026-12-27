@@ -3,7 +3,7 @@ import { type Scene } from "../scene";
 import { type Vector2, Vector3 } from "../Maths/math.vector.pure";
 import { Color4 } from "../Maths/math.color.pure";
 import { type IGetSetVerticesData, VertexData } from "../Meshes/mesh.vertexData";
-import { VertexBuffer, type Buffer } from "../Buffers/buffer.pure";
+import { VertexBuffer, type Buffer, type IWebGPUGeometryVertexStateCache } from "../Buffers/buffer.pure";
 import { SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type Effect } from "../Materials/effect";
@@ -65,9 +65,9 @@ export class Geometry implements IGetSetVerticesData {
     /** @internal */
     public _vertexBuffersVersion = 1;
     /** @internal */
-    public _webgpuVertexStateSlot0: Nullable<import("../Buffers/buffer.pure").IWebGPUGeometryVertexStateCache> = null;
+    public _webgpuVertexStateSlot0: Nullable<IWebGPUGeometryVertexStateCache> = null;
     /** @internal */
-    public _webgpuVertexStateSlot1: Nullable<import("../Buffers/buffer.pure").IWebGPUGeometryVertexStateCache> = null;
+    public _webgpuVertexStateSlot1: Nullable<IWebGPUGeometryVertexStateCache> = null;
     /** @internal */
     public _webgpuVertexStateNextSlot = 0;
     private _isDisposed = false;
@@ -457,8 +457,11 @@ export class Geometry implements IGetSetVerticesData {
 
         if (indexToBind != this._indexBuffer || (!this._vertexArrayObjects && !overrideVertexArrayObjects)) {
             this._engine._currentBoundGeometry = this;
-            this._engine.bindBuffers(vbs, indexToBind, effect, overrideVertexBuffers);
-            this._engine._currentBoundGeometry = null;
+            try {
+                this._engine.bindBuffers(vbs, indexToBind, effect, overrideVertexBuffers);
+            } finally {
+                this._engine._currentBoundGeometry = null;
+            }
             return;
         }
 
