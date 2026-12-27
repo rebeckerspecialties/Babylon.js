@@ -1014,6 +1014,19 @@ function SyncThinInstancePickingSpheres(
     const neededSphereFloats = instancesCount << 2;
     const neededBlockFloats = numBlocks << 2;
 
+    if (
+        storage.pickingLastPickFrameId === frameId &&
+        storage.pickingLastPickMatrixVersion === storage.matrixDataVersion &&
+        storage.pickingLastPickBufferVersion === bufferVersion
+    ) {
+        storage.pickingMultiRayFrameId = frameId;
+    } else {
+        storage.pickingLastPickFrameId = frameId;
+        storage.pickingLastPickMatrixVersion = storage.matrixDataVersion;
+        storage.pickingLastPickBufferVersion = bufferVersion;
+    }
+    const isMultiRay = storage.pickingMultiRayFrameId >= 0 && frameId >= storage.pickingMultiRayFrameId && frameId - storage.pickingMultiRayFrameId <= 1;
+
     let sphereData = storage.pickingSphereData;
     let blockData = storage.pickingBlockData;
     const fullRebuild =
@@ -1038,6 +1051,7 @@ function SyncThinInstancePickingSpheres(
     }
 
     if (
+        !isMultiRay &&
         frameId === storage.pickingLastFullDirtyFrameId &&
         storage.matrixDataVersion === storage.pickingBypassMatrixVersion &&
         bufferVersion === storage.pickingBypassBufferVersion
@@ -1118,6 +1132,7 @@ function SyncThinInstancePickingSpheres(
     const isBulkDirty = dirtyBlocks > numBlocks >> 1;
     const hasNewUpdate = storage.matrixDataVersion !== storage.pickingBypassMatrixVersion || bufferVersion !== storage.pickingBypassBufferVersion;
     if (
+        !isMultiRay &&
         isBulkDirty &&
         hasNewUpdate &&
         storage.pickingLastFullDirtyFrameId >= 0 &&
@@ -1243,6 +1258,67 @@ function SyncThinInstancePickingSpheres(
         }
     }
 
+    let cMinX = Number.POSITIVE_INFINITY;
+    let cMinY = Number.POSITIVE_INFINITY;
+    let cMinZ = Number.POSITIVE_INFINITY;
+    let cMaxX = Number.NEGATIVE_INFINITY;
+    let cMaxY = Number.NEGATIVE_INFINITY;
+    let cMaxZ = Number.NEGATIVE_INFINITY;
+    let cMaxBlockRr = 0;
+    let cloudHasFallback = false;
+    for (let b = 0; b < numBlocks; b++) {
+        const bOff = b << 2;
+        const brSq = blockData[bOff + 3];
+        if (brSq < 0) {
+            cloudHasFallback = true;
+            break;
+        }
+        const bx = blockData[bOff];
+        const by = blockData[bOff + 1];
+        const bz = blockData[bOff + 2];
+        if (bx < cMinX) {
+            cMinX = bx;
+        }
+        if (bx > cMaxX) {
+            cMaxX = bx;
+        }
+        if (by < cMinY) {
+            cMinY = by;
+        }
+        if (by > cMaxY) {
+            cMaxY = by;
+        }
+        if (bz < cMinZ) {
+            cMinZ = bz;
+        }
+        if (bz > cMaxZ) {
+            cMaxZ = bz;
+        }
+        if (brSq > cMaxBlockRr) {
+            cMaxBlockRr = brSq;
+        }
+    }
+    if (cloudHasFallback || numBlocks === 0) {
+        storage.pickingCloudRadiusSq = -1;
+    } else {
+        const ccx = Math.fround(0.5 * (cMinX + cMaxX));
+        const ccy = Math.fround(0.5 * (cMinY + cMaxY));
+        const ccz = Math.fround(0.5 * (cMinZ + cMaxZ));
+        const chx = Math.max(ccx - cMinX, cMaxX - ccx);
+        const chy = Math.max(ccy - cMinY, cMaxY - ccy);
+        const chz = Math.max(ccz - cMinZ, cMaxZ - ccz);
+        const cloudR = (Math.sqrt(chx * chx + chy * chy + chz * chz) + Math.sqrt(cMaxBlockRr)) * 1.0002 + (Math.abs(ccx) + Math.abs(ccy) + Math.abs(ccz)) * 1e-6 + 1e-3;
+        const cloudRr = cloudR * cloudR;
+        if (cloudRr - cloudRr === 0) {
+            storage.pickingCloudCx = ccx;
+            storage.pickingCloudCy = ccy;
+            storage.pickingCloudCz = ccz;
+            storage.pickingCloudRadiusSq = cloudRr;
+        } else {
+            storage.pickingCloudRadiusSq = -1;
+        }
+    }
+
     storage.pickingMatrixRef = thinMatrixData;
     storage.pickingDataBufferRef = dataBuffer;
     storage.pickingMatrixVersion = storage.matrixDataVersion;
@@ -1306,6 +1382,25 @@ function PickThinInstances(
             const rdx = spherePrefilter.rdx;
             const rdy = spherePrefilter.rdy;
             const rdz = spherePrefilter.rdz;
+            const cloudRr = thinStorage.pickingCloudRadiusSq;
+            if (cloudRr >= 0) {
+                const cvx = thinStorage.pickingCloudCx - rox;
+                const cvy = thinStorage.pickingCloudCy - roy;
+                const cvz = thinStorage.pickingCloudCz - roz;
+                const cDot = cvx * rdx + cvy * rdy + cvz * rdz;
+                let cDistSq: number;
+                if (cDot <= 0) {
+                    cDistSq = cvx * cvx + cvy * cvy + cvz * cvz;
+                } else {
+                    const cpx = cvx - cDot * rdx;
+                    const cpy = cvy - cDot * rdy;
+                    const cpz = cvz - cDot * rdz;
+                    cDistSq = cpx * cpx + cpy * cpy + cpz * cpz;
+                }
+                if (cDistSq > cloudRr) {
+                    return pickingInfo;
+                }
+            }
             for (let b = 0; b < numBlocks; b++) {
                 const bOff = b << 2;
                 const brSq = blockData[bOff + 3];

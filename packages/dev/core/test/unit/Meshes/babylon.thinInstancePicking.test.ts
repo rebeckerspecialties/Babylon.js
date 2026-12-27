@@ -7,6 +7,7 @@ import { Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { PickingInfo } from "core/Collisions/pickingInfo";
+import { BoundingInfo } from "core/Culling/boundingInfo";
 import { PickingCustomization, Ray } from "core/Culling/ray";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { BakedVertexAnimationManager } from "core/BakedVertexAnimation/bakedVertexAnimationManager";
@@ -616,6 +617,24 @@ describe("ThinInstance picking", () => {
             advanceFrame();
             expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
             expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.matrixDataVersion);
+
+            // 7) Multi-ray XR frames (>= 2 picks in the same rendered frame) keep the block-sphere + cloud-envelope cache synchronized across consecutive bulk updates
+            Matrix.Translation(cluster18X, 0, 0).copyToArray(buf, 99 * 16);
+            box.doNotSyncBoundingInfo = true;
+            box.setBoundingInfo(new BoundingInfo(new Vector3(-1000, -1000, -1000), new Vector3(1000, 1000, 1000)));
+            advanceFrame();
+            Matrix.Translation(cluster18X + 24, 0, 0).copyToArray(buf, 290 * 16);
+            box.thinInstanceBufferUpdated("matrix");
+            expect(scene.pickWithRay(new Ray(new Vector3(-500, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 24, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            advanceFrame();
+            Matrix.Translation(cluster18X + 27, 0, 0).copyToArray(buf, 290 * 16);
+            box.thinInstanceBufferUpdated("matrix");
+            expect(scene.pickWithRay(new Ray(new Vector3(-500, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 27, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.matrixDataVersion);
+            expect(box._thinInstanceDataStorage.pickingCloudRadiusSq).toBeGreaterThan(0);
         });
     });
 });

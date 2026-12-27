@@ -302,6 +302,22 @@ class _ThinInstanceDataStorage {
     public pickingBypassMatrixVersion = -1;
     /** @internal */
     public pickingBypassBufferVersion = -1;
+    /** @internal */
+    public pickingLastPickFrameId = -1;
+    /** @internal */
+    public pickingLastPickMatrixVersion = -1;
+    /** @internal */
+    public pickingLastPickBufferVersion = -1;
+    /** @internal */
+    public pickingMultiRayFrameId = -1;
+    /** @internal */
+    public pickingCloudCx = 0;
+    /** @internal */
+    public pickingCloudCy = 0;
+    /** @internal */
+    public pickingCloudCz = 0;
+    /** @internal */
+    public pickingCloudRadiusSq = -1;
 
     /** @internal marks an instance range dirty for the picking sphere index */
     public markPickingMatrixRangeDirty(startSlot: number, endSlotExclusive: number): void {
@@ -331,6 +347,14 @@ class _ThinInstanceDataStorage {
         this.pickingLastFullDirtyFrameId = -1;
         this.pickingBypassMatrixVersion = -1;
         this.pickingBypassBufferVersion = -1;
+        this.pickingLastPickFrameId = -1;
+        this.pickingLastPickMatrixVersion = -1;
+        this.pickingLastPickBufferVersion = -1;
+        this.pickingMultiRayFrameId = -1;
+        this.pickingCloudCx = 0;
+        this.pickingCloudCy = 0;
+        this.pickingCloudCz = 0;
+        this.pickingCloudRadiusSq = -1;
     }
 
     /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
