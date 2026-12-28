@@ -11,7 +11,7 @@ import { type TransformNode } from "../Meshes/transformNode.pure";
 import { type Dimension, type Tensor, type TensorLike, type TensorStatic } from "./tensor";
 import { type IVector2Like, type IVector3Like, type IVector4Like, type IQuaternionLike, type IMatrixLike, type IPlaneLike, type IVector3LikeInternal } from "./math.like";
 import { Clamp, Lerp, NormalizeRadians, RandomRange, WithinEpsilon } from "./math.scalar.functions";
-import { CopyMatrixToArray, InvertMatrixToArray, MatrixManagement, MultiplyMatricesToArray } from "./ThinMaths/thinMath.matrix.functions";
+import { InvertMatrixToArray, MatrixManagement, MultiplyMatrixArrays } from "./ThinMaths/thinMath.matrix.functions";
 import { RegisterClass } from "../Misc/typeStore";
 
 /* eslint-disable @typescript-eslint/naming-convention */
@@ -657,8 +657,10 @@ export class Vector2 implements Vector<Tuple<number, 2>, IVector2Like>, IVector2
     public rotateToRef<T extends IVector2Like>(angle: number, result: T): T {
         const cos = Math.cos(angle);
         const sin = Math.sin(angle);
-        result.x = cos * this.x - sin * this.y;
-        result.y = sin * this.x + cos * this.y;
+        const x = cos * this.x - sin * this.y;
+        const y = sin * this.x + cos * this.y;
+        result.x = x;
+        result.y = y;
         return result;
     }
 
@@ -1552,24 +1554,16 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
      * @returns the result
      */
     public getNormalToRef(result: Vector3): Vector3 {
-        /**
-         * Calculates the spherical coordinates of the current vector
-         * so saves on memory rather than importing whole Spherical Class
-         */
-        const radius: number = this.length();
-        let theta: number = Math.acos(this._y / radius);
-        const phi = Math.atan2(this._z, this._x);
-        //makes angle 90 degs to current vector
-        if (theta > Math.PI / 2) {
-            theta -= Math.PI / 2;
-        } else {
-            theta += Math.PI / 2;
+        const vx = this._x;
+        const vy = this._y;
+        const vz = this._z;
+        const xz = Math.hypot(vx, vz);
+        if (xz === 0) {
+            result.set(Math.abs(vy), 0, 0);
+            return result;
         }
-        //Calculates resutant normal vector from spherical coordinate of perpendicular vector
-        const x = radius * Math.sin(theta) * Math.cos(phi);
-        const y = radius * Math.cos(theta);
-        const z = radius * Math.sin(theta) * Math.sin(phi);
-        result.set(x, y, z);
+        const absY = Math.abs(vy);
+        result.set((vx / xz) * absY, vy < 0 ? xz : -xz, (vz / xz) * absY);
         return result;
     }
 
@@ -2606,15 +2600,25 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
      * @returns result input
      */
     public static TransformCoordinatesFromFloatsToRef<T extends Vector3>(x: number, y: number, z: number, transformation: DeepImmutable<Matrix>, result: T): T {
-        const m = transformation.m;
+        const m = (transformation as unknown as { readonly _m?: Tuple<number, 16> })._m ?? transformation.m;
         const rx = x * m[0] + y * m[4] + z * m[8] + m[12];
         const ry = x * m[1] + y * m[5] + z * m[9] + m[13];
         const rz = x * m[2] + y * m[6] + z * m[10] + m[14];
-        const rw = 1 / (x * m[3] + y * m[7] + z * m[11] + m[15]);
+        const m3 = m[3];
+        const m7 = m[7];
+        const m11 = m[11];
+        const m15 = m[15];
 
-        result._x = rx * rw;
-        result._y = ry * rw;
-        result._z = rz * rw;
+        if (m3 === 0 && m7 === 0 && m11 === 0 && m15 === 1 && x - x + (y - y) + (z - z) === 0) {
+            result._x = rx;
+            result._y = ry;
+            result._z = rz;
+        } else {
+            const rw = 1 / (x * m3 + y * m7 + z * m11 + m15);
+            result._x = rx * rw;
+            result._y = ry * rw;
+            result._z = rz * rw;
+        }
         result._isDirty = true;
         return result;
     }
@@ -2659,7 +2663,7 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
      * @returns result input
      */
     public static TransformNormalFromFloatsToRef<T extends Vector3>(x: number, y: number, z: number, transformation: DeepImmutable<Matrix>, result: T): T {
-        const m = transformation.m;
+        const m = (transformation as unknown as { readonly _m?: Tuple<number, 16> })._m ?? transformation.m;
         result._x = x * m[0] + y * m[4] + z * m[8];
         result._y = x * m[1] + y * m[5] + z * m[9];
         result._z = x * m[2] + y * m[6] + z * m[10];
@@ -6614,7 +6618,7 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
             return other;
         }
 
-        if (InvertMatrixToArray(this, other.asArray())) {
+        if (InvertMatrixToArray(this, (other as Matrix)._m ?? other.asArray())) {
             other.markAsUpdated();
         } else {
             other.copyFrom(this);
@@ -6730,8 +6734,29 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
      * @returns the current updated matrix
      */
     public copyFrom(other: DeepImmutable<Matrix>): this {
-        other.copyToArray(this._m);
         const o = other as Matrix;
+        const source = o._m;
+        if (source) {
+            const dst = this._m;
+            dst[0] = source[0];
+            dst[1] = source[1];
+            dst[2] = source[2];
+            dst[3] = source[3];
+            dst[4] = source[4];
+            dst[5] = source[5];
+            dst[6] = source[6];
+            dst[7] = source[7];
+            dst[8] = source[8];
+            dst[9] = source[9];
+            dst[10] = source[10];
+            dst[11] = source[11];
+            dst[12] = source[12];
+            dst[13] = source[13];
+            dst[14] = source[14];
+            dst[15] = source[15];
+        } else {
+            other.copyToArray(this._m);
+        }
         this.updateFlag = o.updateFlag;
         this._updateIdentityStatus(o._isIdentity, o._isIdentityDirty, o._isIdentity3x2, o._isIdentity3x2Dirty);
         return this;
@@ -6744,7 +6769,23 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
      * @returns the current matrix
      */
     public copyToArray(array: Float32Array | Array<number>, offset: number = 0): this {
-        CopyMatrixToArray(this, array, offset);
+        const source = this._m;
+        array[offset] = source[0];
+        array[offset + 1] = source[1];
+        array[offset + 2] = source[2];
+        array[offset + 3] = source[3];
+        array[offset + 4] = source[4];
+        array[offset + 5] = source[5];
+        array[offset + 6] = source[6];
+        array[offset + 7] = source[7];
+        array[offset + 8] = source[8];
+        array[offset + 9] = source[9];
+        array[offset + 10] = source[10];
+        array[offset + 11] = source[11];
+        array[offset + 12] = source[12];
+        array[offset + 13] = source[13];
+        array[offset + 14] = source[14];
+        array[offset + 15] = source[15];
         return this;
     }
 
@@ -6827,7 +6868,7 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
             return result;
         }
 
-        this.multiplyToArray(other, result._m, 0);
+        MultiplyMatrixArrays(this._m, (other as Matrix)._m ?? other.asArray(), result._m, 0);
         result.markAsUpdated();
         return result;
     }
@@ -6839,8 +6880,8 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
      * @param offset defines the offset in the target array where to start storing values
      * @returns the current matrix
      */
-    public multiplyToArray(other: DeepImmutable<Matrix>, result: Float32Array | Array<number>, offset: number): this {
-        MultiplyMatricesToArray(this, other, result, offset);
+    public multiplyToArray(other: DeepImmutable<Matrix>, result: Float32Array | Array<number>, offset: number = 0): this {
+        MultiplyMatrixArrays(this._m, (other as Matrix)._m ?? other.asArray(), result, offset);
         return this;
     }
 
@@ -7821,18 +7862,27 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
         const m = result._m;
         if (c < -1 + Epsilon) {
             // from and to are colinear and opposite direction.
-            // compute a PI rotation on Y axis
-            m[0] = -1;
-            m[1] = 0;
-            m[2] = 0;
+            // compute a PI rotation on the axis perpendicular to from that is the closest to the Y or Z axis
+            const d = useYAxisForCoplanar ? from._y : from._z;
+            const axis = MathTmp.Vector3[0];
+            axis.copyFromFloats(-d * from._x, (useYAxisForCoplanar ? 1 : 0) - d * from._y, (useYAxisForCoplanar ? 0 : 1) - d * from._z);
+            if (axis.lengthSquared() < Epsilon) {
+                // from is along that axis, use the X axis instead
+                axis.copyFromFloats(1 - from._x * from._x, -from._x * from._y, -from._x * from._z);
+            }
+            axis.normalize();
+
+            m[0] = 2 * axis._x * axis._x - 1;
+            m[1] = 2 * axis._x * axis._y;
+            m[2] = 2 * axis._x * axis._z;
             m[3] = 0;
-            m[4] = 0;
-            m[5] = useYAxisForCoplanar ? 1 : -1;
-            m[6] = 0;
+            m[4] = m[1];
+            m[5] = 2 * axis._y * axis._y - 1;
+            m[6] = 2 * axis._y * axis._z;
             m[7] = 0;
-            m[8] = 0;
-            m[9] = 0;
-            m[10] = useYAxisForCoplanar ? -1 : 1;
+            m[8] = m[2];
+            m[9] = m[6];
+            m[10] = 2 * axis._z * axis._z - 1;
             m[11] = 0;
         } else {
             const v = Vector3.Cross(to, from);
@@ -7884,8 +7934,54 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
      * @returns result input
      */
     public static RotationYawPitchRollToRef<T extends Matrix>(yaw: number, pitch: number, roll: number, result: T): T {
-        Quaternion.RotationYawPitchRollToRef(yaw, pitch, roll, MathTmp.Quaternion[0]);
-        MathTmp.Quaternion[0].toRotationMatrix(result);
+        const halfRoll = roll * 0.5;
+        const halfPitch = pitch * 0.5;
+        const halfYaw = yaw * 0.5;
+
+        const sinRoll = Math.sin(halfRoll);
+        const cosRoll = Math.cos(halfRoll);
+        const sinPitch = Math.sin(halfPitch);
+        const cosPitch = Math.cos(halfPitch);
+        const sinYaw = Math.sin(halfYaw);
+        const cosYaw = Math.cos(halfYaw);
+
+        const qx = cosYaw * sinPitch * cosRoll + sinYaw * cosPitch * sinRoll;
+        const qy = sinYaw * cosPitch * cosRoll - cosYaw * sinPitch * sinRoll;
+        const qz = cosYaw * cosPitch * sinRoll - sinYaw * sinPitch * cosRoll;
+        const qw = cosYaw * cosPitch * cosRoll + sinYaw * sinPitch * sinRoll;
+
+        const xx = qx * qx;
+        const yy = qy * qy;
+        const zz = qz * qz;
+        const xy = qx * qy;
+        const zw = qz * qw;
+        const zx = qz * qx;
+        const yw = qy * qw;
+        const yz = qy * qz;
+        const xw = qx * qw;
+
+        const m = result._m;
+        m[0] = 1.0 - 2.0 * (yy + zz);
+        m[1] = 2.0 * (xy + zw);
+        m[2] = 2.0 * (zx - yw);
+        m[3] = 0.0;
+
+        m[4] = 2.0 * (xy - zw);
+        m[5] = 1.0 - 2.0 * (zz + xx);
+        m[6] = 2.0 * (yz + xw);
+        m[7] = 0.0;
+
+        m[8] = 2.0 * (zx + yw);
+        m[9] = 2.0 * (yz - xw);
+        m[10] = 1.0 - 2.0 * (yy + xx);
+        m[11] = 0.0;
+
+        m[12] = 0.0;
+        m[13] = 0.0;
+        m[14] = 0.0;
+        m[15] = 1.0;
+
+        result.markAsUpdated();
         return result;
     }
 
@@ -8901,35 +8997,40 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
      * @returns result input
      */
     public static FromQuaternionToRef<T extends Matrix>(quat: DeepImmutable<Quaternion>, result: T): T {
-        const xx = quat._x * quat._x;
-        const yy = quat._y * quat._y;
-        const zz = quat._z * quat._z;
-        const xy = quat._x * quat._y;
-        const zw = quat._z * quat._w;
-        const zx = quat._z * quat._x;
-        const yw = quat._y * quat._w;
-        const yz = quat._y * quat._z;
-        const xw = quat._x * quat._w;
+        const qx = quat._x;
+        const qy = quat._y;
+        const qz = quat._z;
+        const qw = quat._w;
+        const xx = qx * qx;
+        const yy = qy * qy;
+        const zz = qz * qz;
+        const xy = qx * qy;
+        const zw = qz * qw;
+        const zx = qz * qx;
+        const yw = qy * qw;
+        const yz = qy * qz;
+        const xw = qx * qw;
 
-        result._m[0] = 1.0 - 2.0 * (yy + zz);
-        result._m[1] = 2.0 * (xy + zw);
-        result._m[2] = 2.0 * (zx - yw);
-        result._m[3] = 0.0;
+        const m = result._m;
+        m[0] = 1.0 - 2.0 * (yy + zz);
+        m[1] = 2.0 * (xy + zw);
+        m[2] = 2.0 * (zx - yw);
+        m[3] = 0.0;
 
-        result._m[4] = 2.0 * (xy - zw);
-        result._m[5] = 1.0 - 2.0 * (zz + xx);
-        result._m[6] = 2.0 * (yz + xw);
-        result._m[7] = 0.0;
+        m[4] = 2.0 * (xy - zw);
+        m[5] = 1.0 - 2.0 * (zz + xx);
+        m[6] = 2.0 * (yz + xw);
+        m[7] = 0.0;
 
-        result._m[8] = 2.0 * (zx + yw);
-        result._m[9] = 2.0 * (yz - xw);
-        result._m[10] = 1.0 - 2.0 * (yy + xx);
-        result._m[11] = 0.0;
+        m[8] = 2.0 * (zx + yw);
+        m[9] = 2.0 * (yz - xw);
+        m[10] = 1.0 - 2.0 * (yy + xx);
+        m[11] = 0.0;
 
-        result._m[12] = 0.0;
-        result._m[13] = 0.0;
-        result._m[14] = 0.0;
-        result._m[15] = 1.0;
+        m[12] = 0.0;
+        m[13] = 0.0;
+        m[14] = 0.0;
+        m[15] = 1.0;
 
         result.markAsUpdated();
         return result;

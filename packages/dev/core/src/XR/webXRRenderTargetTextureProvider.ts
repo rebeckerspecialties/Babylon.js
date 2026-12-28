@@ -1,7 +1,7 @@
 import { type AbstractEngine } from "../Engines/abstractEngine";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { MultiviewRenderTarget } from "../Materials/Textures/MultiviewRenderTarget";
-import { RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
+import { RenderTargetTexture, type RenderTargetTextureOptions } from "../Materials/Textures/renderTargetTexture.pure";
 import { type Viewport } from "../Maths/math.viewport";
 import { type IDisposable, type Scene } from "../scene";
 import { type Nullable } from "../types";
@@ -60,11 +60,21 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
      * @param width the width of the render target
      * @param height the height of the render target
      * @param multiview whether the render target should be a multiview render target
+     * @param isTextureArray whether a single-view target wraps a layer of a 2D texture array
+     * @param options optional attachments and draw context for a single-view target
      * @returns the created (but not yet registered) render target texture
      */
-    protected _createRenderTargetTextureShell(width: number, height: number, multiview: boolean): RenderTargetTexture {
-        const textureSize = { width, height };
-        const renderTargetTexture = multiview ? new MultiviewRenderTarget(this._scene, textureSize) : new RenderTargetTexture("XR renderTargetTexture", textureSize, this._scene);
+    protected _createRenderTargetTextureShell(
+        width: number,
+        height: number,
+        multiview: boolean,
+        isTextureArray = false,
+        options?: RenderTargetTextureOptions
+    ): RenderTargetTexture {
+        const textureSize = isTextureArray && !multiview ? { width, height, layers: 1 } : { width, height };
+        const renderTargetTexture = multiview
+            ? new MultiviewRenderTarget(this._scene, textureSize)
+            : new RenderTargetTexture("XR renderTargetTexture", textureSize, this._scene, options);
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;
         return renderTargetTexture;
     }
@@ -78,6 +88,7 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
      * @param colorTexture the internal texture to use as the color attachment, if any
      * @param depthStencilTexture the internal texture to use as the depth/stencil attachment, if any
      * @param multiview whether the render target should be a multiview render target
+     * @param options optional single-view shell initialization options
      * @returns the created render target texture
      */
     protected _createRenderTargetTextureInternal(
@@ -85,14 +96,18 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
         height: number,
         colorTexture: Nullable<InternalTexture>,
         depthStencilTexture: Nullable<InternalTexture>,
-        multiview: boolean
+        multiview: boolean,
+        options?: RenderTargetTextureOptions
     ): RenderTargetTexture {
-        if (multiview) {
+        if (multiview && !colorTexture) {
             // The multiview color/depth array wiring is not implemented on this API-agnostic hook yet.
             // The WebGL provider still owns the array path via its own _createRenderTargetTexture.
             throw new Error("Multiview render targets are not yet supported by the API-agnostic render target creation path.");
         }
-        const renderTargetTexture = this._createRenderTargetTextureShell(width, height, multiview);
+        if (multiview && colorTexture) {
+            colorTexture.isMultiview = true;
+        }
+        const renderTargetTexture = this._createRenderTargetTextureShell(width, height, multiview, false, options);
         const renderTargetWrapper = renderTargetTexture.renderTarget!;
 
         if (colorTexture) {

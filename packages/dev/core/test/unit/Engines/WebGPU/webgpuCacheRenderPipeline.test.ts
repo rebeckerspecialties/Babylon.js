@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { WebGPUCacheRenderPipeline } from "core/Engines/WebGPU/webgpuCacheRenderPipeline";
 import { WebGPUCacheRenderPipelineTree } from "core/Engines/WebGPU/webgpuCacheRenderPipelineTree";
 import { Constants } from "core/Engines/constants";
 import { type Effect } from "core/Materials/effect";
@@ -8,6 +9,12 @@ import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { RegisterEnginesWebGPUExtensionsEngineAlphaToCoverage } from "core/Engines/WebGPU/Extensions/engine.alphaToCoverage.pure";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { Logger } from "core/Misc/logger";
+import { NullEngine } from "core/Engines/nullEngine";
+import { Scene } from "core/scene";
+import { Geometry } from "core/Meshes/geometry";
+import { Buffer, VertexBuffer as ConcreteVertexBuffer } from "core/Buffers/buffer";
+import { WebGPUDataBuffer } from "core/Meshes/WebGPU/webgpuDataBuffer";
+import "core/Buffers/buffer.align";
 
 // Minimal mock types for the pipeline cache tests
 function createMockDevice(): GPUDevice {
@@ -274,6 +281,127 @@ describe("WebGPUCacheRenderPipeline", () => {
                 })
             );
         });
+
+        it("keeps every cached pipeline state key within 31-bit signed Smi bounds across MRT, stencil, float slope scale, and 32-bit textureState", () => {
+            effect = createMockEffect(7, ["position", "normal"]);
+            const sharedBuffer = {};
+            const textures = ["rgba8unorm", "rgba16float", "r32float", "rg16float", "bgra8unorm", "rgba8unorm-srgb", "r16float", "rg8unorm"].map(
+                (textureFormat) => ({ _hardwareTexture: { format: textureFormat } }) as unknown as InternalTexture
+            );
+
+            cache.setMRT(textures);
+            cache.setStencilState(
+                true,
+                Constants.LEQUAL,
+                Constants.INCR,
+                Constants.REPLACE,
+                Constants.KEEP,
+                0xaa,
+                0x55,
+                Constants.GEQUAL,
+                Constants.DECR,
+                Constants.INVERT,
+                Constants.ZERO
+            );
+            cache.setDepthCullingState(true, 1, 2, -1.25, -1000, true, true, Constants.LESS);
+            cache.setAlphaBlendEnabled([true, true], 2);
+            cache.setAlphaBlendFactors(
+                [Constants.GL_ALPHA_FUNCTION_SRC_ALPHA, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA, 1, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA, 1, 1, 1, 1],
+                [Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD]
+            );
+            cache.setBuffers(
+                {
+                    position: createMockVertexBuffer(sharedBuffer, 0, 32),
+                    normal: createMockVertexBuffer(sharedBuffer, 12, 32),
+                },
+                null,
+                null
+            );
+
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 4, 0xffffffff >>> 0);
+
+            const paths = WebGPUCacheRenderPipelineTree.GetPipelines();
+            expect(paths).toHaveLength(1);
+            for (const word of paths[0]) {
+                expect(Number.isInteger(word)).toBe(true);
+                expect(word).toBeGreaterThanOrEqual(-0x40000000);
+                expect(word).toBeLessThanOrEqual(0x3fffffff);
+            }
+        });
+
+        it("distinguishes MRT target-0 blend inheritance from an explicitly disabled secondary target blend", () => {
+            const textures = ["rgba8unorm", "rgba8unorm"].map((textureFormat) => ({ _hardwareTexture: { format: textureFormat } }) as unknown as InternalTexture);
+            cache.setMRT(textures);
+            cache.setAlphaBlendFactors(
+                [1, 1, 1, 1, 1, 1, 1, 1],
+                [Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD]
+            );
+
+            // Target 1 inherits target 0's blend when numTargetEnabled === 1.
+            cache.setAlphaBlendEnabled([true], 1);
+            const inheritedPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            // Target 1 explicitly disables blending when numTargetEnabled === 2.
+            cache.setAlphaBlendEnabled([true, false], 2);
+            const disabledSecondaryPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            expect(disabledSecondaryPipeline).not.toBe(inheritedPipeline);
+            expect(device.createRenderPipeline).toHaveBeenCalledTimes(2);
+            expect(vi.mocked(device.createRenderPipeline).mock.calls[0][0].fragment?.targets).toEqual([
+                expect.objectContaining({ blend: expect.any(Object) }),
+                expect.objectContaining({ blend: expect.any(Object) }),
+            ]);
+            expect(vi.mocked(device.createRenderPipeline).mock.calls[1][0].fragment?.targets).toEqual([
+                expect.objectContaining({ blend: expect.any(Object) }),
+                expect.not.objectContaining({ blend: expect.any(Object) }),
+            ]);
+        });
+
+        it("distinguishes swapped MRT target blend modes, disabled target 0 with blended target 1, and fractional zOffset slope scales", () => {
+            const textures = ["rgba8unorm", "rgba8unorm"].map((textureFormat) => ({ _hardwareTexture: { format: textureFormat } }) as unknown as InternalTexture);
+            cache.setMRT(textures);
+
+            const premul = [1, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA, 1, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA];
+            const additive = [1, 1, 1, 1];
+            const addEq = [Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD];
+
+            cache.setAlphaBlendEnabled([true, true], 2);
+            cache.setAlphaBlendFactors([...premul, ...additive], addEq);
+            const p1 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setAlphaBlendFactors([...additive, ...premul], addEq);
+            const p2 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setAlphaBlendEnabled([false, true], 1);
+            cache.setAlphaBlendFactors([1, 0, 1, 0, ...additive], addEq);
+            const p3 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setDepthBiasSlopeScale(-1.25);
+            const p4 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setDepthBiasSlopeScale(-1.75);
+            const p5 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            expect(new Set([p1, p2, p3, p4, p5]).size).toBe(5);
+            expect(device.createRenderPipeline).toHaveBeenCalledTimes(5);
+        });
+
+        it("distinguishes viewCount changes while keeping rasterizationState within 30-bit Smi bounds", () => {
+            cache.setViewCount(1);
+            const mono = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 4, 0xffffffff >>> 0);
+
+            cache.setViewCount(2);
+            const stereo = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 4, 0xffffffff >>> 0);
+
+            expect(stereo).not.toBe(mono);
+            for (const path of WebGPUCacheRenderPipelineTree.GetPipelines()) {
+                for (const word of path) {
+                    expect(Number.isInteger(word)).toBe(true);
+                    expect(word).toBeGreaterThanOrEqual(-0x40000000);
+                    expect(word).toBeLessThanOrEqual(0x3fffffff);
+                }
+            }
+        });
     });
 
     describe("ReleaseEffect", () => {
@@ -528,6 +656,233 @@ describe("WebGPUCacheRenderPipeline", () => {
             expect(engine.areAllEffectsReady()).toBe(false);
             await completeAgain();
             expect(engine.areAllEffectsReady()).toBe(true);
+        });
+    });
+
+    describe("Geometry vertex state cache", () => {
+        const createEngineWithGpuResources = () => {
+            const nullEngine = new NullEngine();
+            vi.spyOn(nullEngine, "createVertexBuffer").mockImplementation(() => new WebGPUDataBuffer({} as GPUBuffer));
+            return nullEngine;
+        };
+
+        const bindGeometryToCache = (geometry: Geometry, targetEffect: Effect, overrides?: { [kind: string]: VertexBuffer | null }) => {
+            const hostEngine = geometry.getScene().getEngine() as unknown as WebGPUEngine & { _cacheRenderPipeline: WebGPUCacheRenderPipelineTree };
+            const prevPipelineCache = hostEngine._cacheRenderPipeline;
+            hostEngine._cacheRenderPipeline = cache;
+            const bindSpy = vi.spyOn(hostEngine, "bindBuffers").mockImplementation(function (this: WebGPUEngine, vbs, ib, eff, ov) {
+                WebGPUEngine.prototype.bindBuffers.call(this, vbs, ib, eff, ov);
+            });
+            try {
+                geometry._bind(targetEffect, null, overrides);
+            } finally {
+                bindSpy.mockRestore();
+                hostEngine._cacheRenderPipeline = prevPipelineCache;
+            }
+        };
+
+        it("reuses cached Geometry vertex state across stereo and multi-pass draws without re-probing effectiveBuffer", () => {
+            const nullEngine = createEngineWithGpuResources();
+            const scene = new Scene(nullEngine);
+            try {
+                const geometry = new Geometry("stereo-geom", scene);
+                const interleavedData = new Float32Array([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]);
+                const sharedBuffer = new Buffer(nullEngine, interleavedData, false, 6);
+                const posVB = sharedBuffer.createVertexBuffer(ConcreteVertexBuffer.PositionKind, 0, 3);
+                const normVB = sharedBuffer.createVertexBuffer(ConcreteVertexBuffer.NormalKind, 3, 3);
+                const uvVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 1, 0, 0, 1]), ConcreteVertexBuffer.UVKind, false);
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(normVB, 3);
+                geometry.setVerticesBuffer(uvVB, 3);
+
+                const mainEffect = createMockEffect(101, ["position", "normal", "uv"]);
+                const depthEffect = createMockEffect(102, ["position"]);
+
+                bindGeometryToCache(geometry, mainEffect);
+                const mainPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, mainEffect, 1, 0);
+                expect(cache.vertexBuffers).toEqual([posVB, uvVB]);
+
+                bindGeometryToCache(geometry, depthEffect);
+                const depthPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, depthEffect, 1, 0);
+                expect(cache.vertexBuffers).toEqual([posVB]);
+
+                const effectiveBufferDesc = Object.getOwnPropertyDescriptor(ConcreteVertexBuffer.prototype, "effectiveBuffer")!;
+                const effectiveBufferGetterSpy = vi.fn(effectiveBufferDesc.get!);
+                Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", {
+                    ...effectiveBufferDesc,
+                    get: effectiveBufferGetterSpy,
+                });
+                try {
+                    // Simulate Eye 0 + Eye 1 draws for both main and depth passes
+                    for (let eye = 0; eye < 2; eye++) {
+                        bindGeometryToCache(geometry, mainEffect);
+                        expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, mainEffect, 1, 0)).toBe(mainPipeline);
+                        expect(cache.vertexBuffers).toEqual([posVB, uvVB]);
+
+                        bindGeometryToCache(geometry, depthEffect);
+                        expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, depthEffect, 1, 0)).toBe(depthPipeline);
+                        expect(cache.vertexBuffers).toEqual([posVB]);
+                    }
+                    expect(effectiveBufferGetterSpy).not.toHaveBeenCalled();
+                } finally {
+                    Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", effectiveBufferDesc);
+                }
+            } finally {
+                scene.dispose();
+                nullEngine.dispose();
+            }
+        });
+
+        it("invalidates cached Geometry vertex state on buffer replacement, removal, rebuild, overrides, and missing-buffer logging", () => {
+            const nullEngine = createEngineWithGpuResources();
+            const scene = new Scene(nullEngine);
+            const prevLog = WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer;
+            try {
+                const geometry = new Geometry("mutating-geom", scene);
+                const sharedBuffer = new Buffer(nullEngine, new Float32Array([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), false, 6);
+                const posVB = sharedBuffer.createVertexBuffer(ConcreteVertexBuffer.PositionKind, 0, 3);
+                const separateNormVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), ConcreteVertexBuffer.NormalKind, false);
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(separateNormVB, 3);
+
+                const litEffect = createMockEffect(201, ["position", "normal"]);
+                bindGeometryToCache(geometry, litEffect);
+                const unmergedPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect(cache.vertexBuffers).toEqual([posVB, separateNormVB]);
+
+                // Replace normal buffer with one sharing position's DataBuffer -> layout merges into 1 slot
+                const mergedNormVB = sharedBuffer.createVertexBuffer(ConcreteVertexBuffer.NormalKind, 3, 3);
+                geometry.setVerticesBuffer(mergedNormVB, 3);
+                bindGeometryToCache(geometry, litEffect);
+                const mergedPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect(mergedPipeline).not.toBe(unmergedPipeline);
+                expect(cache.vertexBuffers).toEqual([posVB]);
+
+                // Override normal buffer for a single draw -> bypasses Geometry cache, then resumes Geometry cache
+                const overrideNormVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), ConcreteVertexBuffer.NormalKind, false);
+                bindGeometryToCache(geometry, litEffect, { normal: overrideNormVB });
+                expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(unmergedPipeline);
+                expect(cache.vertexBuffers).toEqual([posVB, overrideNormVB]);
+
+                bindGeometryToCache(geometry, litEffect);
+                expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(mergedPipeline);
+                expect(cache.vertexBuffers).toEqual([posVB]);
+
+                // Rebuild underlying buffer (e.g. context/device restore) -> invalidates Buffer._stateVersion
+                posVB._rebuild();
+                bindGeometryToCache(geometry, litEffect);
+                expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(mergedPipeline);
+
+                // Remove normal attribute -> binds empty vertex buffer and still logs every draw when LogErrorIfNoVertexBuffer is enabled
+                geometry.removeVerticesData(ConcreteVertexBuffer.NormalKind);
+                WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer = true;
+                const errorSpy = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+                try {
+                    bindGeometryToCache(geometry, litEffect);
+                    cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                    bindGeometryToCache(geometry, litEffect);
+                    cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                    expect(errorSpy).toHaveBeenCalledTimes(2);
+                } finally {
+                    errorSpy.mockRestore();
+                }
+                overrideNormVB.dispose();
+            } finally {
+                WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer = prevLog;
+                scene.dispose();
+                nullEngine.dispose();
+            }
+        });
+
+        it("invalidates cached Geometry vertex state when VertexBuffer.instanceDivisor toggles stepMode in place", () => {
+            const nullEngine = createEngineWithGpuResources();
+            const scene = new Scene(nullEngine);
+            try {
+                const geometry = new Geometry("divisor-geom", scene);
+                const posVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false);
+                const normVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), ConcreteVertexBuffer.NormalKind, false);
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(normVB, 3);
+
+                const litEffect = createMockEffect(301, ["position", "normal"]);
+                bindGeometryToCache(geometry, litEffect);
+                const perVertexPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect(vi.mocked(device.createRenderPipeline).mock.lastCall?.[0].vertex.buffers).toEqual([
+                    expect.objectContaining({ stepMode: "vertex" }),
+                    expect.objectContaining({ stepMode: "vertex" }),
+                ]);
+
+                // Toggle instanceDivisor in place on the same VertexBuffer and underlying Buffer
+                geometry.getVertexBuffer(ConcreteVertexBuffer.NormalKind)!.instanceDivisor = 1;
+                bindGeometryToCache(geometry, litEffect);
+                const instancedNormalPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect(instancedNormalPipeline).not.toBe(perVertexPipeline);
+                expect(vi.mocked(device.createRenderPipeline).mock.lastCall?.[0].vertex.buffers).toEqual([
+                    expect.objectContaining({ stepMode: "vertex" }),
+                    expect.objectContaining({ stepMode: "instance" }),
+                ]);
+
+                // Toggle back to per-vertex -> returns to the cached per-vertex pipeline
+                geometry.getVertexBuffer(ConcreteVertexBuffer.NormalKind)!.instanceDivisor = 0;
+                bindGeometryToCache(geometry, litEffect);
+                expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(perVertexPipeline);
+            } finally {
+                scene.dispose();
+                nullEngine.dispose();
+            }
+        });
+
+        it("keeps Geometry vertex state cached when unrelated buffers are created, rebuilt, or disposed, and invalidates on aligned buffer re-creation", () => {
+            const nullEngine = createEngineWithGpuResources();
+            vi.spyOn(nullEngine, "createDynamicVertexBuffer").mockImplementation(() => new WebGPUDataBuffer({} as GPUBuffer));
+            nullEngine._features.forceVertexBufferStrideAndOffsetMultiple4Bytes = true;
+            const scene = new Scene(nullEngine);
+            try {
+                const geometry = new Geometry("scoped-geom", scene);
+                const posVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false);
+                const colors3VB = new ConcreteVertexBuffer(nullEngine, new Uint8Array([255, 0, 0, 0, 255, 0, 0, 0, 255]), "colors3", {
+                    updatable: true,
+                    stride: 3,
+                    size: 3,
+                    type: ConcreteVertexBuffer.UNSIGNED_BYTE,
+                    normalized: true,
+                    useBytes: true,
+                });
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(colors3VB, 3);
+
+                const colorEffect = createMockEffect(401, ["position", "colors3"]);
+                bindGeometryToCache(geometry, colorEffect);
+                const pipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, colorEffect, 1, 0);
+
+                // Creating, rebuilding, and disposing an unrelated Buffer must not evict geometry's cached vertex state
+                const unrelatedBuffer = new Buffer(nullEngine, new Float32Array([1, 2, 3, 4]), true, 4);
+                unrelatedBuffer._rebuild();
+                unrelatedBuffer.dispose();
+
+                const effectiveBufferDesc = Object.getOwnPropertyDescriptor(ConcreteVertexBuffer.prototype, "effectiveBuffer")!;
+                const effectiveBufferGetterSpy = vi.fn(effectiveBufferDesc.get!);
+                Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", {
+                    ...effectiveBufferDesc,
+                    get: effectiveBufferGetterSpy,
+                });
+                try {
+                    bindGeometryToCache(geometry, colorEffect);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, colorEffect, 1, 0)).toBe(pipeline);
+                    expect(effectiveBufferGetterSpy).not.toHaveBeenCalled();
+
+                    // Updating the 3-byte-stride VertexBuffer recreates its 4-byte-aligned GPU buffer -> invalidates geometry's cache
+                    colors3VB.update(new Uint8Array([0, 0, 255, 255, 0, 0, 0, 255, 0]));
+                    bindGeometryToCache(geometry, colorEffect);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, colorEffect, 1, 0)).toBe(pipeline);
+                    expect(effectiveBufferGetterSpy).toHaveBeenCalled();
+                } finally {
+                    Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", effectiveBufferDesc);
+                }
+            } finally {
+                scene.dispose();
+                nullEngine.dispose();
+            }
         });
     });
 });

@@ -756,6 +756,9 @@ export class SpriteManager implements ISpriteManager {
         serializationObject.disableDepthWrite = this.disableDepthWrite;
         serializationObject.pixelPerfect = this.pixelPerfect;
         serializationObject.useLogarithmicDepth = this.useLogarithmicDepth;
+        serializationObject.renderingGroupId = this.renderingGroupId;
+        serializationObject.layerMask = this.layerMask;
+        serializationObject.isPickable = this.isPickable;
 
         if (this.texture) {
             if (serializeTexture) {
@@ -811,6 +814,15 @@ export class SpriteManager implements ISpriteManager {
         if (parsedManager.useLogarithmicDepth !== undefined) {
             manager.useLogarithmicDepth = parsedManager.useLogarithmicDepth;
         }
+        if (parsedManager.renderingGroupId !== undefined) {
+            manager.renderingGroupId = parsedManager.renderingGroupId;
+        }
+        if (parsedManager.layerMask !== undefined) {
+            manager.layerMask = parsedManager.layerMask;
+        }
+        if (parsedManager.isPickable !== undefined) {
+            manager.isPickable = parsedManager.isPickable;
+        }
 
         if (parsedManager.metadata !== undefined) {
             manager.metadata = parsedManager.metadata;
@@ -818,8 +830,10 @@ export class SpriteManager implements ISpriteManager {
 
         if (parsedManager.texture) {
             manager.texture = Texture.Parse(parsedManager.texture, scene, rootUrl) as Texture;
-        } else if (parsedManager.textureName) {
-            manager.texture = new Texture(rootUrl + parsedManager.textureUrl, scene, false, parsedManager.invertY !== undefined ? parsedManager.invertY : true);
+        } else if (parsedManager.textureUrl) {
+            const textureUrl = String(parsedManager.textureUrl);
+            const isAbsoluteUrl = textureUrl.startsWith("data:") || textureUrl.startsWith("blob:") || /^[a-z][a-z\d+.-]*:\/\//i.test(textureUrl);
+            manager.texture = new Texture(isAbsoluteUrl ? textureUrl : rootUrl + textureUrl, scene, false, parsedManager.invertY !== undefined ? parsedManager.invertY : true);
         }
 
         for (const parsedSprite of parsedManager.sprites) {

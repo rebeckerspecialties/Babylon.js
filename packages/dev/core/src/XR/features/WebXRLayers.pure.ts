@@ -26,6 +26,7 @@ import { Color4 } from "../../Maths/math.color.pure";
 import { type LensFlareSystem } from "../../LensFlares/lensFlareSystem";
 import { Logger } from "../../Misc/logger";
 import { type Nullable } from "../../types";
+import { RegisterEngineMultiview } from "../../Engines/Extensions/engine.multiview.pure";
 import { type Observer } from "../../Misc/observable.pure";
 import { type Scene } from "../../scene.pure";
 import { TransformNode } from "../../Meshes/transformNode.pure";
@@ -308,8 +309,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 throw new Error("Expected a WebGPU graphics binding for a WebGPU engine.");
             }
             this._xrGPUBinding = binding.binding;
-            // Multiview is not yet supported on the WebGPU XR path; force single-view (two sub-images).
-            this._isMultiviewEnabled = false;
+            this._isMultiviewEnabled = Boolean(this._options.preferMultiviewOnInit && engine.getCaps().multiview);
+            if (this._isMultiviewEnabled) {
+                RegisterEngineMultiview();
+            }
             this._createWebGPUProjectionLayer(webGPUProjectionTextureUsage);
         } else {
             const binding = this._xrSessionManager._getGraphicsBinding();
@@ -715,8 +718,14 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
         init.textureUsage = textureUsage ?? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
+        if (this._options.projectionLayerInit?.depthFormat === 0) {
+            delete init.depthStencilFormat;
+        }
+        if (this._isMultiviewEnabled) {
+            (init as XRGPUProjectionLayerInit & { textureType?: string }).textureType = "texture-array";
+        }
         const projLayer = binding.createProjectionLayer(init);
-        const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
+        const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, this._isMultiviewEnabled, binding, init.depthStencilFormat);
         this._ownedLayers.add(layer);
         this._addXRSessionLayer(layer, !this._projectionLayerInitialized);
         return layer;
@@ -1067,7 +1076,16 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._layerCleanupFunctions.delete(wrapper);
         };
         this._layerCleanupFunctions.set(wrapper, cleanup);
-        this._xrSessionManager.onXRSessionEnded.addOnce(cleanup);
+        try {
+            if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+                this._xrSessionManager._addMandatorySessionEndedObserver(cleanup, undefined, undefined, undefined, true);
+            } else {
+                this._xrSessionManager.onXRSessionEnded.addOnce(cleanup);
+            }
+        } catch (error) {
+            cleanup();
+            throw error;
+        }
         return wrapper;
     }
 
@@ -1107,25 +1125,42 @@ export class WebXRLayers extends WebXRAbstractFeature {
             throw new Error("Could not find the RTT provider for the layer");
         }
         // render the flare system to the rtt
-        rttProvider.onRenderTargetTextureCreatedObservable.add((data) => {
-            data.texture.clearColor = new Color4(0, 0, 0, 0);
-            data.texture.customRenderFunction = () => {
-                flareSystem.render();
-            };
+        let renderTargetCreatedObserver: Nullable<Observer<any>> = null;
+        let sessionInitObserver: Nullable<Observer<XRSession>> = null;
+        try {
+            renderTargetCreatedObserver = rttProvider.onRenderTargetTextureCreatedObservable.add((data) => {
+                data.texture.clearColor = new Color4(0, 0, 0, 0);
+                data.texture.customRenderFunction = () => {
+                    flareSystem.render();
+                };
 
-            // add to the scene's render targets
-            // this._xrSessionManager.scene.onBeforeCameraRenderObservable.add(() => {
-            //     data.texture.render();
-            // });
-        });
-        // remove the lens flare system from the scene
-        this._xrSessionManager.onXRSessionInit.add(() => {
-            this._xrSessionManager.scene.lensFlareSystems.splice(this._xrSessionManager.scene.lensFlareSystems.indexOf(flareSystem), 1);
-        });
-        // add it back when the session ends
-        this._xrSessionManager.onXRSessionEnded.add(() => {
-            this._xrSessionManager.scene.lensFlareSystems.push(flareSystem);
-        });
+                // add to the scene's render targets
+                // this._xrSessionManager.scene.onBeforeCameraRenderObservable.add(() => {
+                //     data.texture.render();
+                // });
+            });
+            // remove the lens flare system from the scene
+            sessionInitObserver = this._xrSessionManager.onXRSessionInit.add(() => {
+                this._xrSessionManager.scene.lensFlareSystems.splice(this._xrSessionManager.scene.lensFlareSystems.indexOf(flareSystem), 1);
+            });
+            // add it back when the session ends
+            const restoreLensFlare = () => {
+                this._xrSessionManager.scene.lensFlareSystems.push(flareSystem);
+            };
+            if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+                this._xrSessionManager._addMandatorySessionEndedObserver(restoreLensFlare);
+            } else {
+                this._xrSessionManager.onXRSessionEnded.add(restoreLensFlare);
+            }
+        } catch (error) {
+            if (sessionInitObserver) {
+                this._xrSessionManager.onXRSessionInit.remove(sessionInitObserver);
+            }
+            if (renderTargetCreatedObserver) {
+                rttProvider.onRenderTargetTextureCreatedObservable.remove(renderTargetCreatedObserver);
+            }
+            throw error;
+        }
 
         return wrapper;
     }

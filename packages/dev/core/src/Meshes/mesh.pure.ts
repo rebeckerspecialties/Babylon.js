@@ -266,6 +266,96 @@ class _ThinInstanceDataStorage {
     public previousMatrixHistoryBuffer: Nullable<Buffer> = null;
     /** @internal */
     public userBuffersStorage: any = undefined;
+    /** @internal */
+    private static _NextPickingOwnerId = 1;
+    /** @internal */
+    public readonly pickingOwnerId = _ThinInstanceDataStorage._NextPickingOwnerId++;
+    /** @internal compact 16-byte/instance (cx, cy, cz, radiusSq) picking spheres; radiusSq < 0 marks non-affine fallback */
+    public pickingSphereData: Nullable<Float32Array> = null;
+    /** @internal compact 16-byte/16-instance-block (bcx, bcy, bcz, blockRadiusSq) picking spheres; blockRadiusSq < 0 marks non-affine fallback */
+    public pickingBlockData: Nullable<Float32Array> = null;
+    /** @internal */
+    public pickingMatrixRef: Nullable<Float32Array> = null;
+    /** @internal */
+    public pickingDataBufferRef: Nullable<DataBuffer> = null;
+    /** @internal */
+    public pickingMatrixVersion = -1;
+    /** @internal */
+    public pickingBufferVersion = -1;
+    /** @internal */
+    public pickingCacheCount = 0;
+    /** @internal */
+    public pickingDirtyStart = 0;
+    /** @internal */
+    public pickingDirtyEnd = 0x7fffffff;
+    /** @internal */
+    public pickingRawCx = Number.NaN;
+    /** @internal */
+    public pickingRawCy = Number.NaN;
+    /** @internal */
+    public pickingRawCz = Number.NaN;
+    /** @internal */
+    public pickingRawRadiusSq = -1;
+    /** @internal */
+    public pickingLastFullDirtyFrameId = -1;
+    /** @internal */
+    public pickingBypassMatrixVersion = -1;
+    /** @internal */
+    public pickingBypassBufferVersion = -1;
+    /** @internal */
+    public pickingLastPickFrameId = -1;
+    /** @internal */
+    public pickingLastPickMatrixVersion = -1;
+    /** @internal */
+    public pickingLastPickBufferVersion = -1;
+    /** @internal */
+    public pickingMultiRayFrameId = -1;
+    /** @internal */
+    public pickingCloudCx = 0;
+    /** @internal */
+    public pickingCloudCy = 0;
+    /** @internal */
+    public pickingCloudCz = 0;
+    /** @internal */
+    public pickingCloudRadiusSq = -1;
+
+    /** @internal marks an instance range dirty for the picking sphere index */
+    public markPickingMatrixRangeDirty(startSlot: number, endSlotExclusive: number): void {
+        if (startSlot < this.pickingDirtyStart) {
+            this.pickingDirtyStart = startSlot;
+        }
+        if (endSlotExclusive > this.pickingDirtyEnd) {
+            this.pickingDirtyEnd = endSlotExclusive;
+        }
+    }
+
+    /** @internal clears cached thin-instance picking spheres */
+    public resetPickingCache(): void {
+        this.pickingSphereData = null;
+        this.pickingBlockData = null;
+        this.pickingMatrixRef = null;
+        this.pickingDataBufferRef = null;
+        this.pickingMatrixVersion = -1;
+        this.pickingBufferVersion = -1;
+        this.pickingCacheCount = 0;
+        this.pickingDirtyStart = 0;
+        this.pickingDirtyEnd = 0x7fffffff;
+        this.pickingRawCx = Number.NaN;
+        this.pickingRawCy = Number.NaN;
+        this.pickingRawCz = Number.NaN;
+        this.pickingRawRadiusSq = -1;
+        this.pickingLastFullDirtyFrameId = -1;
+        this.pickingBypassMatrixVersion = -1;
+        this.pickingBypassBufferVersion = -1;
+        this.pickingLastPickFrameId = -1;
+        this.pickingLastPickMatrixVersion = -1;
+        this.pickingLastPickBufferVersion = -1;
+        this.pickingMultiRayFrameId = -1;
+        this.pickingCloudCx = 0;
+        this.pickingCloudCy = 0;
+        this.pickingCloudCz = 0;
+        this.pickingCloudRadiusSq = -1;
+    }
 
     /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
     public resetPreviousMatrixHistory(): void {
@@ -275,6 +365,7 @@ class _ThinInstanceDataStorage {
         this.previousMatrixBufferUploadedCount = 0;
         this.previousMatrixFrameId = -1;
         this.previousMatrixHistoryBuffer = null;
+        this.resetPickingCache();
     }
 }
 
@@ -997,6 +1088,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Clone parameters allowing mesh to be updated in case of parametric shapes.
         this._originalBuilderSideOrientation = source._originalBuilderSideOrientation;
         this._creationDataStorage = source._creationDataStorage;
+
+        // The sideOrientation setter computed the hint with the current handedness of the scene, which may have changed since the source was created
+        this._internalAbstractMeshDataInfo._sideOrientationHint = source._internalAbstractMeshDataInfo._sideOrientationHint;
 
         // Animation ranges
         if (source._ranges) {
@@ -1724,15 +1818,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             return false;
         }
 
-        if (!super.isReady(completeCheck)) {
+        if (!completeCheck) {
+            return this._nodeDataStorage._isReady;
+        }
+
+        if (!super.isReady(true)) {
             return false;
         }
 
         if (!this.subMeshes || this.subMeshes.length === 0) {
-            return true;
-        }
-
-        if (!completeCheck) {
             return true;
         }
 
@@ -1959,7 +2053,13 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         const bias = this.geometry ? this.geometry.boundingBias : null;
-        this._refreshBoundingInfo(this._getData(options, null, VertexBuffer.PositionKind), bias);
+        const isRawGeometry = !(
+            options.cache ||
+            (options.applyMorph && this.morphTargetManager) ||
+            (options.applySkeleton && this.skeleton) ||
+            (options.applyBakedVertexAnimation && this.bakedVertexAnimationManager?.isEnabled)
+        );
+        this._refreshBoundingInfo(this._getData(options, null, VertexBuffer.PositionKind), bias, isRawGeometry);
         return this;
     }
 
@@ -3783,7 +3883,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             drawWrapper._recordedIndexBuffer !== this._getDrawnIndexBuffer() ||
             drawWrapper._recordedInstances !== this._getDrawnInstanceCount() ||
             drawWrapper._recordedSceneUbo !== this.getScene().getSceneUniformBuffer() ||
-            !this._areSharedBuffersFirst(effectiveMesh, withLights)
+            drawWrapper._recordedMaterialBuffer !== material._uniformBuffer.getBuffer() ||
+            !this._areSharedBuffersFirst(effectiveMesh, withLights, material)
         ) {
             return false;
         }
@@ -3823,7 +3924,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             for (const light of effectiveMesh.lightSources) {
                 const generator = light.getShadowGenerator(scene.activeCamera) ?? light.getShadowGenerator();
                 if (
-                    light._renderId !== renderId ||
+                    !light._isDataCurrent(renderId) ||
                     recordedLights[count++] !== (generator?.getShadowMap()?.getInternalTexture() ?? null) ||
                     recordedLights[count++] !== (generator?._getReceiversUniformBuffer?.() ?? null)
                 ) {
@@ -3836,17 +3937,23 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     }
 
     /**
-     * Whether the shared uniform buffers a draw binds (the scene's, the mesh's and the lights') are on the first buffer of their frame.
+     * Whether the shared uniform buffers a draw binds (scene, mesh, material and lights) are on the first buffer of their frame.
      * A draw recorded with a later one depends on the order of the frame's writes, and one encoded again while a buffer moved on (written
      * again by an earlier pass of the frame) would bind the first buffer, with the earlier values, where a full draw binds the new one.
      * Never in floating origin mode, where a bind writes the world matrix minus the eye in the mesh's uniform buffer
      * @param effectiveMesh the mesh providing the world matrix and the lights
      * @param withLights whether the draw binds the lights
+     * @param material the material providing the shared uniform values
      * @returns true if they all are
      */
-    private _areSharedBuffersFirst(effectiveMesh: AbstractMesh, withLights: boolean): boolean {
+    private _areSharedBuffersFirst(effectiveMesh: AbstractMesh, withLights: boolean, material: Material): boolean {
         const scene = this.getScene();
-        if (scene.floatingOriginMode || !scene.getSceneUniformBuffer()._isFirstBufferBound() || !effectiveMesh.getMeshUniformBuffer()._isFirstBufferBound()) {
+        if (
+            scene.floatingOriginMode ||
+            !scene.getSceneUniformBuffer()._isFirstBufferBound() ||
+            !effectiveMesh.getMeshUniformBuffer()._isFirstBufferBound() ||
+            !material._uniformBuffer._isFirstBufferBound()
+        ) {
             return false;
         }
         if (withLights) {
@@ -3929,7 +4036,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         domainState = 0
     ): void {
         const scene = this.getScene();
-        const kept = scene.getEngine()._canKeepRecordedDraw(drawWrapper) && this._areSharedBuffersFirst(effectiveMesh, withLights);
+        const kept = scene.getEngine()._canKeepRecordedDraw(drawWrapper) && this._areSharedBuffersFirst(effectiveMesh, withLights, material);
         // the per-draw values this full bind wrote: the reference of this frame for the draws of this material with this effect
         material._keepRecordedDrawReference(drawWrapper.effect!, kept ? drawWrapper : null, domain);
         if (!kept) {
@@ -3953,6 +4060,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         drawWrapper._recordedDomainState = this._getConfiguredState(domainState);
         drawWrapper._recordedIndexBuffer = this._getDrawnIndexBuffer();
         drawWrapper._recordedSceneUbo = scene.getSceneUniformBuffer();
+        drawWrapper._recordedMaterialBuffer = material._uniformBuffer.getBuffer();
         const recordedVertexBuffers = (drawWrapper._recordedVertexBuffers ??= []);
         recordedVertexBuffers.length = 0;
         const vertexBuffers = this._geometry?.getVertexBuffers();
@@ -4065,7 +4173,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     this._setAlphaModes(engine, subMesh.getMaterial()!);
                 }
                 const recordedEffect = recordedDrawWrapper.effect;
-                for (const step of scene._beforeRenderingMeshStage) {
+                for (let stepIndex = 0; stepIndex < scene._beforeRenderingMeshStage.length; stepIndex++) {
+                    const step = scene._beforeRenderingMeshStage[stepIndex];
                     step.action(this, subMesh, batch, recordedEffect);
                 }
                 // the states its material sets before it binds, as in its full draw: the stencil an earlier draw set would stay in the
@@ -4073,7 +4182,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 subMesh.getMaterial()!._setStates(recordedDrawWrapper._recordedReverse);
                 engine._replayRecordedDraw(recordedDrawWrapper, pipelineWaitOwner);
                 this._uniformBuffer._markBufferUsed();
-                for (const step of scene._afterRenderingMeshStage) {
+                subMesh.getMaterial()!._uniformBuffer._markBufferUsed();
+                for (let stepIndex = 0; stepIndex < scene._afterRenderingMeshStage.length; stepIndex++) {
+                    const step = scene._afterRenderingMeshStage[stepIndex];
                     step.action(this, subMesh, batch, recordedEffect);
                 }
                 return this;
@@ -4154,7 +4265,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const effect = drawWrapper?.effect ?? null;
 
-        for (const step of scene._beforeRenderingMeshStage) {
+        for (let stepIndex = 0; stepIndex < scene._beforeRenderingMeshStage.length; stepIndex++) {
+            const step = scene._beforeRenderingMeshStage[stepIndex];
             step.action(this, subMesh, batch, effect);
         }
 
@@ -4225,7 +4337,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._keepRecordedDraw(drawWrapper, subMesh, effectiveMaterial, effectiveMesh, true);
         }
 
-        for (const step of scene._afterRenderingMeshStage) {
+        for (let stepIndex = 0; stepIndex < scene._afterRenderingMeshStage.length; stepIndex++) {
+            const step = scene._afterRenderingMeshStage[stepIndex];
             step.action(this, subMesh, batch, effect);
         }
 
@@ -4938,6 +5051,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         // Save mesh bounding info
         const meshBoundingInfo = this.getBoundingInfo();
+        const hadCustomBoundingInfo = this._hasCustomBoundingInfo;
 
         // Save previous submeshes
         const previousSubmeshes = this.geometry ? this.subMeshes.slice(0) : [];
@@ -5005,9 +5119,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             const boundingInfo = previousOne.getBoundingInfo();
             const subMesh = SubMesh.AddToMesh(previousOne.materialIndex, previousOne.indexStart, previousOne.indexCount, previousOne.indexStart, previousOne.indexCount, this);
             subMesh.setBoundingInfo(boundingInfo);
+            subMesh._hasCustomBoundingInfo = previousOne._hasCustomBoundingInfo;
         }
 
         this.setBoundingInfo(meshBoundingInfo);
+        this._hasCustomBoundingInfo = hadCustomBoundingInfo;
 
         this.synchronizeInstances();
 
@@ -5558,7 +5674,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (impostor) {
                 serializationObject.physicsMass = impostor.getParam("mass");
                 serializationObject.physicsFriction = impostor.getParam("friction");
-                serializationObject.physicsRestitution = impostor.getParam("mass");
+                serializationObject.physicsRestitution = impostor.getParam("restitution");
                 serializationObject.physicsImpostor = impostor.type;
             }
         }
@@ -5607,7 +5723,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (impostor) {
                     serializationInstance.physicsMass = impostor.getParam("mass");
                     serializationInstance.physicsFriction = impostor.getParam("friction");
-                    serializationInstance.physicsRestitution = impostor.getParam("mass");
+                    serializationInstance.physicsRestitution = impostor.getParam("restitution");
                     serializationInstance.physicsImpostor = impostor.type;
                 }
             }
@@ -6680,6 +6796,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Setting properties
         meshSubclass.checkCollisions = source.checkCollisions;
         meshSubclass.sideOrientation = source.sideOrientation;
+        meshSubclass._internalAbstractMeshDataInfo._sideOrientationHint = source._internalAbstractMeshDataInfo._sideOrientationHint;
 
         // Cleaning
         if (disposeSource) {

@@ -62,7 +62,7 @@ export class RenderTargetWrapper {
      */
     public setDepthStencilTexture(texture: Nullable<InternalTexture>, disposeExisting = true) {
         this._flushLazyClear(texture);
-        if (disposeExisting && this._depthStencilTexture) {
+        if (disposeExisting && this._depthStencilTexture && this._depthStencilTexture !== texture) {
             this._depthStencilTexture.dispose();
         }
 

@@ -4,10 +4,7 @@
     // diffusely refracted light.
     fn sampleIrradiance(
         surfaceNormal: vec3f
-        #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-            , vEnvironmentIrradianceSH: vec3f
-        #endif
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             , iblMatrix: mat4x4f
         #endif
         #ifdef USEIRRADIANCEMAP
@@ -36,7 +33,7 @@
     ) -> vec3f {
         var environmentIrradiance = vec3f(0., 0., 0.);
 
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             var irradianceVector = (iblMatrix * vec4f(surfaceNormal, 0.0f)).xyz;
             var irradianceView = (iblMatrix * vec4f(viewDirectionW, 0.0f)).xyz;
             #if !defined(USE_IRRADIANCE_DOMINANT_DIRECTION) && !defined(REALTIME_FILTERING)
@@ -60,19 +57,15 @@
             #endif
         #endif
         #ifdef USESPHERICALFROMREFLECTIONMAP
-            #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                environmentIrradiance = vEnvironmentIrradianceSH;
-            #else
-                #if defined(REALTIME_FILTERING)
-                    environmentIrradiance = irradiance(reflectionSampler, reflectionSamplerSampler, irradianceVector, reflectionFilteringInfo, diffuseRoughness, surfaceAlbedo, irradianceView
-                    #ifdef IBL_CDF_FILTERING
-                        , icdfSampler
-                        , icdfSamplerSampler
-                    #endif
-                    );
-                #else
-                    environmentIrradiance = computeEnvironmentIrradiance(irradianceVector);
+            #if defined(REALTIME_FILTERING)
+                environmentIrradiance = irradiance(reflectionSampler, reflectionSamplerSampler, irradianceVector, reflectionFilteringInfo, diffuseRoughness, surfaceAlbedo, irradianceView
+                #ifdef IBL_CDF_FILTERING
+                    , icdfSampler
+                    , icdfSamplerSampler
                 #endif
+                );
+            #else
+                environmentIrradiance = computeEnvironmentIrradiance(irradianceVector);
             #endif
         #elif defined(USEIRRADIANCEMAP)
             #ifdef REFLECTIONMAP_3D
@@ -142,6 +135,25 @@
         #endif
         return reflectionCoords;
     }
+
+    #ifdef REFLECTIONMAP_3D
+        // Maps a world-space direction, such as a refracted one, to the direction that samples the environment, as
+        // createReflectionCoords maps the reflected direction of a cubic map: parallax-corrected for a local cubemap,
+        // rotated and flipped for an inverted cubic map, then flipped for opposite Z.
+        fn createReflectionCoordsFromDirection(vPositionW: vec3f, directionW: vec3f) -> vec3f
+        {
+            #if defined(REFLECTIONMAP_CUBIC) && defined(USE_LOCAL_REFLECTIONMAP_CUBIC)
+                var reflectionCoords: vec3f = computeCubicCoordsFromDirection(parallaxCorrectNormal(vPositionW, directionW, uniforms.vReflectionSize, uniforms.vReflectionPosition), uniforms.reflectionMatrix);
+            #else
+                var reflectionCoords: vec3f = computeCubicCoordsFromDirection(directionW, uniforms.reflectionMatrix);
+            #endif
+
+            #ifdef REFLECTIONMAP_OPPOSITEZ
+                reflectionCoords.z *= -1.0f;
+            #endif
+            return reflectionCoords;
+        }
+    #endif
 
     fn sampleRadiance(
         alphaG: f32
@@ -238,10 +250,10 @@
         reflectionLOD = reflectionLOD * reflectionMicrosurfaceInfos.y + reflectionMicrosurfaceInfos.z;
 
         #ifdef REALTIME_FILTERING
-            var view = (uniforms.reflectionMatrix * vec4f(viewDirectionW, 0.0f)).xyz;
-            var tangent = (uniforms.reflectionMatrix * vec4f(geoInfo.anisotropicTangent, 0.0f)).xyz;
-            var bitangent = (uniforms.reflectionMatrix * vec4f(geoInfo.anisotropicBitangent, 0.0f)).xyz;
-            var normal = (uniforms.reflectionMatrix * vec4f(normalW, 0.0f)).xyz;
+            var view = computeCubicCoordsFromDirection(viewDirectionW, uniforms.reflectionMatrix);
+            var tangent = computeCubicCoordsFromDirection(geoInfo.anisotropicTangent, uniforms.reflectionMatrix);
+            var bitangent = computeCubicCoordsFromDirection(geoInfo.anisotropicBitangent, uniforms.reflectionMatrix);
+            var normal = computeCubicCoordsFromDirection(normalW, uniforms.reflectionMatrix);
             #ifdef REFLECTIONMAP_OPPOSITEZ
                 view.z *= -1.0f;
                 tangent.z *= -1.0f;
@@ -300,10 +312,7 @@
                     } else {
                         reflectionCoords = reflect(-viewDirectionW, bentNormal);
                     }
-                    reflectionCoords = (uniforms.reflectionMatrix * vec4f(reflectionCoords, 0.f)).xyz;
-                    #ifdef REFLECTIONMAP_OPPOSITEZ
-                        reflectionCoords.z *= -1.0f;
-                    #endif
+                    reflectionCoords = createReflectionCoordsFromDirection(positionW, reflectionCoords);
                 #else
                     var sampleDirection: vec3f;
                     if (isRefraction) {
@@ -364,6 +373,25 @@
             return clamp(E_F82 * ECF, vec3f(0.0), vec3f(1.0));
         #else
             return getReflectanceFromBRDFLookup(reflectance.coloredF0, reflectance.coloredF90, environmentBrdf);
+        #endif
+    }
+#else
+    // Without the lookup table, geometryInfo puts the weights of an analytic Schlick Fresnel in environmentBrdf.x, and of the
+    // metal's F82 dip in z.
+    fn computeDielectricIblFresnel(reflectance: ReflectanceParams, environmentBrdf: vec3f) -> f32
+    {
+        return mix(reflectance.F0, reflectance.F90, environmentBrdf.x);
+    }
+
+    fn computeConductorIblFresnel(reflectance: ReflectanceParams, environmentBrdf: vec3f) -> vec3f
+    {
+        #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+            // coloredF90 is the F82 edge tint, not the grazing reflectance, which is white: as with the table, without its
+            // compensation for multiple scattering.
+            let b: vec3f = getF82B(reflectance.coloredF0, reflectance.coloredF90);
+            return clamp(getF82DirectionalAlbedo(reflectance.coloredF0, vec3f(1.0), b, environmentBrdf), vec3f(0.0), vec3f(1.0));
+        #else
+            return mix(reflectance.coloredF0, reflectance.coloredF90, vec3f(environmentBrdf.x));
         #endif
     }
 #endif

@@ -406,7 +406,8 @@ export class RenderingManager {
             }
 
             // Render
-            for (const step of this._scene._beforeRenderingGroupDrawStage) {
+            for (let stepIndex = 0; stepIndex < this._scene._beforeRenderingGroupDrawStage.length; stepIndex++) {
+                const step = this._scene._beforeRenderingGroupDrawStage[stepIndex];
                 step.action(index);
             }
             renderingGroup.render(
@@ -420,7 +421,8 @@ export class RenderingManager {
                 renderTransparentMeshes,
                 customRenderTransparentSubMeshes
             );
-            for (const step of this._scene._afterRenderingGroupDrawStage) {
+            for (let stepIndex = 0; stepIndex < this._scene._afterRenderingGroupDrawStage.length; stepIndex++) {
+                const step = this._scene._afterRenderingGroupDrawStage[stepIndex];
                 step.action(index);
             }
 
@@ -536,6 +538,28 @@ export class RenderingManager {
         if (this.maintainStateBetweenFrames) {
             (this._dispatchedParticles ??= new Set()).add(particleSystem);
         }
+    }
+
+    /** @internal */
+    public _hasDispatchedParticles(): boolean {
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            const group = this._renderingGroups[index];
+            if (group && group._hasDispatchedParticles()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @internal */
+    public _hasDispatchedSprites(): boolean {
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            const group = this._renderingGroups[index];
+            if (group && group._hasDispatchedSprites()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

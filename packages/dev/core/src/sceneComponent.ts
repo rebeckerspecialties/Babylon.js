@@ -230,13 +230,17 @@ export type PointerMoveStageAction = (
 
 /**
  * Strong typing of a pointer up/down action.
+ * A pointer up action is also called when a simulated press that began in the pointer down stage is canceled rather than
+ * completed: `canceled` is true and `pickResult` is the pick that pointer down action returned. The action then releases
+ * what that press holds, without picking anything up or clicking.
  */
 export type PointerUpDownStageAction = (
     unTranslatedPointerX: number,
     unTranslatedPointerY: number,
     pickResult: Nullable<PickingInfo>,
     evt: IPointerEvent,
-    doubleClick: boolean
+    doubleClick: boolean,
+    canceled?: boolean
 ) => Nullable<PickingInfo>;
 
 /**
@@ -245,11 +249,19 @@ export type PointerUpDownStageAction = (
  */
 export class Stage<T extends Function> extends Array<{ index: number; component: ISceneComponent; action: T }> {
     /**
+     * Ensures `Array` methods such as `slice`, `splice`, `map`, and `filter` allocate plain arrays
+     * instead of invoking the private `Stage` constructor with a numeric length.
+     */
+    public static override get [Symbol.species](): ArrayConstructor {
+        return Array;
+    }
+
+    /**
      * Hide ctor from the rest of the world.
      * @param items The items to add.
      */
-    private constructor(items?: { index: number; component: ISceneComponent; action: T }[]) {
-        super(...(<any>items));
+    private constructor(...items: { index: number; component: ISceneComponent; action: T }[]) {
+        super(...items);
     }
 
     /**
@@ -257,7 +269,13 @@ export class Stage<T extends Function> extends Array<{ index: number; component:
      * @returns A new instance of a Stage
      */
     static Create<T extends Function>(): Stage<T> {
-        return Object.create(Stage.prototype) as Stage<T>;
+        const stage = new Stage<T>();
+        // When downleveled to ES5 (`babylon.es5.js`), `_super.apply(this, ...)` invokes `Array.apply`,
+        // which returns a fresh `Array` with `Array.prototype` rather than `Stage.prototype`.
+        if (!(stage instanceof Stage)) {
+            Object.setPrototypeOf(stage, Stage.prototype);
+        }
+        return stage;
     }
 
     /**

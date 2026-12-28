@@ -122,6 +122,7 @@ function createFakeEngine() {
     fakeEngine._lazyClearBoundLayer = 0;
     fakeEngine._cacheTextureViews = new WebGPUCacheTextureView();
     fakeEngine._cacheRenderPipeline = {
+        setViewCount: vi.fn(),
         setColorFormat: vi.fn(),
         setDepthStencilFormat: vi.fn(),
         setMRT: vi.fn(),

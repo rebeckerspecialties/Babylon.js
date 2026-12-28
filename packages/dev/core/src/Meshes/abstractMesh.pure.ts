@@ -9,7 +9,7 @@ import { type Node } from "../node";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type IGetSetVerticesData, VertexData } from "../Meshes/mesh.vertexData";
 import { TransformNode } from "../Meshes/transformNode.pure";
-import { type SubMesh } from "../Meshes/subMesh.pure";
+import { SubMesh } from "../Meshes/subMesh.pure";
 import { PickingInfo } from "../Collisions/pickingInfo";
 import { type IntersectionInfo } from "../Collisions/intersectionInfo";
 import { type ICullable, BoundingInfo } from "../Culling/boundingInfo";
@@ -30,7 +30,7 @@ import { _MeshCollisionData } from "../Collisions/meshCollisionData";
 import { _WarnImport, _IsSideEffectImplemented, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
 import { FromHalfFloat } from "../Misc/halfFloat";
 import { type RawTexture } from "../Materials/Textures/rawTexture";
-import { extractMinAndMax } from "../Maths/math.functions";
+import { extractMinAndMaxToRef } from "../Maths/math.functions";
 import { Color3, Color4 } from "../Maths/math.color.pure";
 import { Epsilon } from "../Maths/math.constants";
 import { type Plane } from "../Maths/math.plane";
@@ -308,6 +308,143 @@ class _FacetDataStorage {
 
 /**
  * @internal
+ * Inline 2-camera cache for per-camera `[meshToRender, frameId]` selections so single-camera,
+ * multiview XR, and 2-eye stereo XR avoid allocating or probing a per-mesh `Map` on every frame,
+ * while remaining drop-in compatible with `get`/`set` callers and spilling to a `Map` only when
+ * 3+ distinct cameras evaluate the same mesh.
+ */
+class _MeshLODCache {
+    private _camera0: Nullable<Camera> = null;
+    private _entry0: Nullable<[Nullable<AbstractMesh>, number]> = null;
+    private _camera1: Nullable<Camera> = null;
+    private _entry1: Nullable<[Nullable<AbstractMesh>, number]> = null;
+    private _extra: Nullable<Map<Camera, [Nullable<AbstractMesh>, number]>> = null;
+
+    public get(camera: Camera): [Nullable<AbstractMesh>, number] | undefined {
+        if (this._camera0 === camera) {
+            return this._entry0!;
+        }
+        if (this._camera1 === camera) {
+            return this._entry1!;
+        }
+        return this._extra ? this._extra.get(camera) : undefined;
+    }
+
+    public set(camera: Camera, entry: [Nullable<AbstractMesh>, number]): this {
+        if (this._camera0 === camera) {
+            this._entry0 = entry;
+            return this;
+        }
+        if (this._camera1 === camera) {
+            this._entry1 = entry;
+            return this;
+        }
+        if (this._camera0 === null) {
+            this._extra?.delete(camera);
+            this._camera0 = camera;
+            this._entry0 = entry;
+            return this;
+        }
+        if (this._camera1 === null) {
+            this._extra?.delete(camera);
+            this._camera1 = camera;
+            this._entry1 = entry;
+            return this;
+        }
+        if (!this._extra) {
+            this._extra = new Map();
+        }
+        this._extra.set(camera, entry);
+        return this;
+    }
+
+    public resetOrCreate(camera: Camera, defaultMesh: AbstractMesh): [Nullable<AbstractMesh>, number] {
+        if (this._camera0 === camera) {
+            const entry = this._entry0!;
+            entry[1] = -1;
+            return entry;
+        }
+        if (this._camera1 === camera) {
+            const entry = this._entry1!;
+            entry[1] = -1;
+            return entry;
+        }
+        const extra = this._extra;
+        if (this._camera0 === null) {
+            let entry: [Nullable<AbstractMesh>, number] | undefined;
+            if (extra) {
+                entry = extra.get(camera);
+                if (entry) {
+                    extra.delete(camera);
+                    entry[1] = -1;
+                }
+            }
+            if (!entry) {
+                entry = [defaultMesh, -1];
+            }
+            this._camera0 = camera;
+            this._entry0 = entry;
+            return entry;
+        }
+        if (this._camera1 === null) {
+            let entry: [Nullable<AbstractMesh>, number] | undefined;
+            if (extra) {
+                entry = extra.get(camera);
+                if (entry) {
+                    extra.delete(camera);
+                    entry[1] = -1;
+                }
+            }
+            if (!entry) {
+                entry = [defaultMesh, -1];
+            }
+            this._camera1 = camera;
+            this._entry1 = entry;
+            return entry;
+        }
+        let map = extra;
+        if (!map) {
+            map = this._extra = new Map();
+        }
+        let entry = map.get(camera);
+        if (entry) {
+            entry[1] = -1;
+        } else {
+            entry = [defaultMesh, -1];
+            map.set(camera, entry);
+        }
+        return entry;
+    }
+
+    public delete(camera: Camera): boolean {
+        if (this._camera0 === camera) {
+            this._camera0 = this._camera1;
+            this._entry0 = this._entry1;
+            this._camera1 = null;
+            this._entry1 = null;
+            this._extra?.delete(camera);
+            return true;
+        }
+        if (this._camera1 === camera) {
+            this._camera1 = null;
+            this._entry1 = null;
+            this._extra?.delete(camera);
+            return true;
+        }
+        return this._extra ? this._extra.delete(camera) : false;
+    }
+
+    public clear(): void {
+        this._camera0 = null;
+        this._entry0 = null;
+        this._camera1 = null;
+        this._entry1 = null;
+        this._extra?.clear();
+    }
+}
+
+/**
+ * @internal
  **/
 class _InternalAbstractMeshDataInfo {
     public _hasVertexAlpha = false;
@@ -325,7 +462,7 @@ class _InternalAbstractMeshDataInfo {
     public _isActiveIntermediate = false;
     public _onlyForInstancesIntermediate = false;
     public _actAsRegularMesh = false;
-    public _currentLOD: Map<Camera, [Nullable<AbstractMesh>, number]> = new Map();
+    public _currentLOD = new _MeshLODCache();
     public _collisionRetryCount: number = 3;
     public _morphTargetManager: Nullable<MorphTargetManager> = null;
     public _renderingGroupId = 0;
@@ -342,6 +479,8 @@ class _InternalAbstractMeshDataInfo {
      * Bounding info that is unnafected by the addition of thin instances
      */
     public _rawBoundingInfo: Nullable<BoundingInfo> = null;
+    /** @internal */
+    public _ownedRawBoundingInfo: Nullable<BoundingInfo> = null;
     /** @internal
      * This value will indicate us that at some point, the mesh was specifically used with the opposite winding order
      * We use that as a clue to force the material to sideOrientation = null
@@ -918,16 +1057,17 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * customizes getMaterialForRenderPass is always a candidate.
      * @param material defines the material to check
      * @param drawWrappers defines the draw wrappers of the submesh, indexed by render pass id
+     * @param materials if defined, the materials to check instead (the keys of the map): any of them will do
      * @returns false when no render pass with a draw wrapper can resolve to the material
      * @internal
      */
-    public _mayRenderWithMaterial(material: Material, drawWrappers: Array<DrawWrapper>): boolean {
+    public _mayRenderWithMaterial(material: Nullable<Material>, drawWrappers: Array<DrawWrapper>, materials?: ReadonlyMap<Material, unknown>): boolean {
         if (this.getMaterialForRenderPass !== AbstractMesh.prototype.getMaterialForRenderPass) {
             return true;
         }
 
         const meshMaterial = this.material;
-        if (meshMaterial === material || !meshMaterial || (meshMaterial as MultiMaterial).getSubMaterial !== undefined) {
+        if ((materials ? materials.has(meshMaterial!) : meshMaterial === material) || !meshMaterial || (meshMaterial as MultiMaterial).getSubMaterial !== undefined) {
             return true;
         }
 
@@ -940,7 +1080,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             if (materialForRenderPass.length < drawWrappers.length) {
                 for (let passId = 0; passId < materialForRenderPass.length; passId++) {
                     const passMaterial = materialForRenderPass[passId];
-                    if (!passMaterial || (passMaterial !== material && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
+                    if (!passMaterial || (!(materials ? materials.has(passMaterial) : passMaterial === material) && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
                         continue;
                     }
                     if (drawWrappers[passId]) {
@@ -963,7 +1103,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
                             passMaterial = materialForRenderPass[basePassId];
                         }
                     }
-                    if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+                    if (passMaterial && ((materials ? materials.has(passMaterial) : passMaterial === material) || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
                         return true;
                     }
                 }
@@ -1201,6 +1341,8 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     public _masterMesh: Nullable<AbstractMesh> = null;
     protected _boundingInfo: Nullable<BoundingInfo> = null;
     protected _boundingInfoIsDirty = true;
+    /** @internal */
+    public _hasCustomBoundingInfo = false;
     /** @internal */
     public _renderId = 0;
 
@@ -1753,6 +1895,24 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 
     /**
+     * Gets this mesh's own bounding info without delegating to `_masterMesh`.
+     * Returns null when this mesh has no own bounding info.
+     * @internal
+     */
+    public _getOwnBoundingInfo(): Nullable<BoundingInfo> {
+        if (this._boundingInfoIsDirty) {
+            if (this._updateBoundingInfo !== AbstractMesh.prototype._updateBoundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._updateBoundingInfo();
+            } else if (this._boundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._boundingInfo.update(this.worldMatrixFromCache);
+            }
+        }
+        return this._boundingInfo;
+    }
+
+    /**
      * Returns the bounding info unnafected by instance data.
      * @returns the bounding info of the mesh unaffected by instance data.
      */
@@ -1767,6 +1927,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setBoundingInfo(boundingInfo: BoundingInfo): AbstractMesh {
         this._boundingInfo = boundingInfo;
+        this._hasCustomBoundingInfo = true;
         return this;
     }
 
@@ -1786,6 +1947,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public buildBoundingInfo(minimum: DeepImmutable<Vector3>, maximum: DeepImmutable<Vector3>, worldMatrix?: DeepImmutable<Matrix>) {
         this._boundingInfo = new BoundingInfo(minimum, maximum, worldMatrix);
+        this._hasCustomBoundingInfo = true;
         return this._boundingInfo;
     }
 
@@ -1964,22 +2126,37 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public abstract refreshBoundingInfo(applySkeletonOrOptions: boolean | IMeshDataOptions, applyMorph: boolean): AbstractMesh;
 
+    private static readonly _RefreshBoundsPool: Array<{ minimum: Vector3; maximum: Vector3 }> = [];
+
     /**
      * @internal
      */
-    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>): void {
+    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
-            const extend = extractMinAndMax(data, 0, this.getTotalVertices(), bias);
-            if (this._boundingInfo) {
-                this._boundingInfo.reConstruct(extend.minimum, extend.maximum);
-            } else {
-                this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
+            const bounds = AbstractMesh._RefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+            try {
+                extractMinAndMaxToRef(data, 0, this.getTotalVertices(), bounds.minimum, bounds.maximum, bias);
+                if (this._boundingInfo) {
+                    this._boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+                } else {
+                    this._boundingInfo = new BoundingInfo(bounds.minimum, bounds.maximum);
+                }
+                this._hasCustomBoundingInfo = false;
+            } finally {
+                AbstractMesh._RefreshBoundsPool.push(bounds);
             }
         }
 
         if (this.subMeshes) {
             for (let index = 0; index < this.subMeshes.length; index++) {
-                this.subMeshes[index].refreshBoundingInfo(data);
+                const subMesh = this.subMeshes[index];
+                if (subMesh.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo) {
+                    subMesh._refreshBoundingInfo(data, isRawGeometry);
+                } else {
+                    subMesh._geometryBoundingSnapshot = null;
+                    subMesh.refreshBoundingInfo(data);
+                    subMesh._geometryBoundingSnapshot = null;
+                }
             }
         }
 
@@ -2418,30 +2595,66 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         worldToUse?: Matrix,
         skipBoundingInfo = false
     ): PickingInfo {
-        const pickingInfo = new PickingInfo();
+        return this._intersectsLocalRayCore(ray, fastCheck, trianglePredicate, onlyBoundingInfo, worldToUse, skipBoundingInfo) ?? new PickingInfo();
+    }
+
+    private static readonly _DefaultIntersects = AbstractMesh.prototype.intersects;
+
+    /**
+     * Intersects the mesh with a local-space ray without allocating a PickingInfo when the ray misses.
+     * Delegates to public `intersects` whenever a subclass or instance overrides it.
+     * @internal
+     */
+    public _intersectsLocalRay(
+        ray: Ray,
+        fastCheck?: boolean,
+        trianglePredicate?: TrianglePickingPredicate,
+        onlyBoundingInfo = false,
+        worldToUse?: Matrix,
+        skipBoundingInfo = false
+    ): Nullable<PickingInfo> {
+        if (this.intersects !== AbstractMesh._DefaultIntersects) {
+            const customResult = this.intersects(ray, fastCheck, trianglePredicate, onlyBoundingInfo, worldToUse, skipBoundingInfo);
+            return customResult && customResult.hit ? customResult : null;
+        }
+        return this._intersectsLocalRayCore(ray, fastCheck, trianglePredicate, onlyBoundingInfo, worldToUse, skipBoundingInfo);
+    }
+
+    private _intersectsLocalRayCore(
+        ray: Ray,
+        fastCheck?: boolean,
+        trianglePredicate?: TrianglePickingPredicate,
+        onlyBoundingInfo = false,
+        worldToUse?: Matrix,
+        skipBoundingInfo = false
+    ): Nullable<PickingInfo> {
         const className = this.getClassName();
         const intersectionThreshold = className === "InstancedLinesMesh" || className === "LinesMesh" || className === "GreasedLineMesh" ? (this as any).intersectionThreshold : 0;
         const boundingInfo = this.getBoundingInfo();
         if (!this.subMeshes) {
-            return pickingInfo;
+            return null;
         }
         if (
             !skipBoundingInfo &&
             (!ray.intersectsSphere(boundingInfo.boundingSphere, intersectionThreshold) || !ray.intersectsBox(boundingInfo.boundingBox, intersectionThreshold))
         ) {
-            return pickingInfo;
+            return null;
         }
 
         if (onlyBoundingInfo) {
-            pickingInfo.hit = skipBoundingInfo ? false : true;
-            pickingInfo.pickedMesh = skipBoundingInfo ? null : this;
-            pickingInfo.distance = skipBoundingInfo ? 0 : Vector3.Distance(ray.origin, boundingInfo.boundingSphere.center);
+            if (skipBoundingInfo) {
+                return null;
+            }
+            const pickingInfo = new PickingInfo();
+            pickingInfo.hit = true;
+            pickingInfo.pickedMesh = this;
+            pickingInfo.distance = Vector3.Distance(ray.origin, boundingInfo.boundingSphere.center);
             pickingInfo.subMeshId = 0;
             return pickingInfo;
         }
 
         if (!this._generatePointsArray()) {
-            return pickingInfo;
+            return null;
         }
 
         let intersectInfo: Nullable<IntersectionInfo> = null;
@@ -2472,6 +2685,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         // no sub mesh support intersection, fallback to BBox that has already be done
         if (!anySubmeshSupportIntersect) {
+            const pickingInfo = new PickingInfo();
             pickingInfo.hit = true;
             pickingInfo.pickedMesh = this;
             pickingInfo.distance = Vector3.Distance(ray.origin, boundingInfo.boundingSphere.center);
@@ -2514,6 +2728,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             const pickedPoint = worldDirection.addInPlace(worldOrigin);
 
             // Return result
+            const pickingInfo = new PickingInfo();
             pickingInfo.hit = true;
             pickingInfo.distance = Vector3.Distance(worldOrigin, pickedPoint);
             pickingInfo.pickedPoint = pickedPoint;
@@ -2526,7 +2741,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             return pickingInfo;
         }
 
-        return pickingInfo;
+        return null;
     }
 
     /**

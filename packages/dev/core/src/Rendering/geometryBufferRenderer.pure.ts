@@ -8,6 +8,7 @@ import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
+import { type ThinTexture } from "../Materials/Textures/thinTexture";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
@@ -200,6 +201,20 @@ export class GeometryBufferRenderer {
      */
     public static readonly MESH_BLEND_TAG_TEXTURE_TYPE = 9;
 
+    // the irradiance texture of each geometry buffer renderer that renders its irradiance itself (see _indexIrradianceTexture)
+    private static readonly _IrradianceTexturesWithoutDirectLight = /*#__PURE__*/ new WeakSet<ThinTexture>();
+
+    /**
+     * @internal
+     * Whether a texture is the irradiance texture a geometry buffer renderer renders now. It holds the environment lighting only, unlike
+     * the irradiance of the prepass or the frame graph, so a material sampling it adds the direct lighting itself.
+     * @param texture defines the texture
+     * @returns true if a geometry buffer renderer renders its irradiance in the texture
+     */
+    public static _IsIrradianceWithoutDirectLight(texture: ThinTexture): boolean {
+        return GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.has(texture);
+    }
+
     /**
      * Dictionary used to store the previous transformation matrices of each rendered mesh
      * in order to compute objects velocities when enableVelocity is set to "true"
@@ -284,6 +299,7 @@ export class GeometryBufferRenderer {
     private _enableIrradiance: boolean = false;
     private _enableObjectId: boolean = false;
     private _enableMeshBlendTag: boolean = false;
+    private _enableMultiview: boolean = false;
     private _depthFormat: number;
     private _clearColor = new Color4(0, 0, 0, 0);
     private _clearDepthColor = new Color4(0, 0, 0, 1); // sets an invalid value by default - depth in the depth texture is view.z, so 0 is not possible because view.z can't be less than camera.minZ
@@ -303,6 +319,8 @@ export class GeometryBufferRenderer {
     private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
+    // the irradiance texture of the renderer while it renders it (see _indexIrradianceTexture)
+    private _indexedIrradianceTexture: Nullable<ThinTexture> = null;
     private _prePassRenderer: PrePassRenderer;
     private _attachmentsFromPrePass: number[];
     private _useUbo: boolean;
@@ -322,6 +340,8 @@ export class GeometryBufferRenderer {
         this._linkedWithPrePass = true;
         this._prePassRenderer = prePassRenderer;
         this._scene._setPreviousWorldMatricesRequired(this, false);
+        // the prepass renders the outputs, with the direct light in its irradiance
+        this._indexIrradianceTexture(null);
 
         if (this._multiRenderTarget) {
             // its textures are the prepass's
@@ -730,6 +750,54 @@ export class GeometryBufferRenderer {
             this.dispose();
             this._createRenderTargets();
         }
+    }
+
+    /**
+     * Gets whether single-pass WebGPU multiview rendering is enabled for the G buffer.
+     */
+    public get enableMultiview(): boolean {
+        return this._enableMultiview;
+    }
+
+    /**
+     * Sets whether single-pass WebGPU multiview rendering is enabled for the G buffer.
+     * When enabled on a WebGPU engine with multiview support (and without PrePass or velocity outputs),
+     * the G buffer allocates 2-layer 2D texture arrays and renders both eyes in a single pass.
+     */
+    public set enableMultiview(enable: boolean) {
+        if (this._enableMultiview === enable) {
+            return;
+        }
+        this._enableMultiview = enable;
+        if (!this._linkedWithPrePass) {
+            const prevRenderList = this._multiRenderTarget?.renderList ?? null;
+            const prevSamples = this._multiRenderTarget?.samples ?? 1;
+            const prevRefreshRate = this._multiRenderTarget?.refreshRate ?? 1;
+            const prevActiveCamera = this._multiRenderTarget?.activeCamera ?? null;
+            this.dispose();
+            this._createRenderTargets();
+            if (this._multiRenderTarget) {
+                this._multiRenderTarget.renderList = prevRenderList;
+                this._multiRenderTarget.refreshRate = prevRefreshRate;
+                this._multiRenderTarget.activeCamera = prevActiveCamera;
+                if (prevSamples > 1) {
+                    this._multiRenderTarget.samples = prevSamples;
+                }
+            }
+        }
+    }
+
+    private _isMultiviewEnabled(): boolean {
+        const engine = this._scene.getEngine();
+        return (
+            this._enableMultiview &&
+            !this._linkedWithPrePass &&
+            !this._enableVelocity &&
+            !this._enableVelocityLinear &&
+            engine.isWebGPU &&
+            !!engine.getCaps().multiview &&
+            this._useUbo
+        );
     }
 
     /**
@@ -1323,6 +1391,11 @@ export class GeometryBufferRenderer {
             defines.push("#define PROJECT_WORLD_VIEW_PROJECTION");
         }
 
+        if (this._multiRenderTarget.isMultiview) {
+            defines.push("#define MULTIVIEW");
+        }
+
+        // Get correct effect
         const engine = this._scene.getEngine();
 
         // The micro-surface texture, once the other attributes are known. The UV set it brings goes next to the other UV sets or, where
@@ -1424,7 +1497,26 @@ export class GeometryBufferRenderer {
         if (this._multiRenderTarget?.renderTarget && this.scene.getEngine()._currentRenderTarget === this._multiRenderTarget.renderTarget) {
             this.scene.getEngine().unBindFramebuffer(this._multiRenderTarget?.renderTarget);
         }
-        this.getGBuffer().dispose();
+        const gBuffer = this.getGBuffer();
+        // (its textures, released, leave the index)
+        gBuffer.dispose();
+        gBuffer._onTexturesChanged = null;
+    }
+
+    /**
+     * Records the irradiance texture of the geometry buffer in the index the materials look up, while the renderer renders it itself.
+     * @param textures defines the textures of the geometry buffer, or null once they are released
+     */
+    private _indexIrradianceTexture(textures: Nullable<ThinTexture[]>): void {
+        const index = GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight;
+        if (this._indexedIrradianceTexture) {
+            index.delete(this._indexedIrradianceTexture);
+        }
+        const texture = (this._enableIrradiance && !this._linkedWithPrePass && textures?.[this._irradianceIndex]) || null;
+        if (texture) {
+            index.add(texture);
+        }
+        this._indexedIrradianceTexture = texture;
     }
 
     private _assignRenderTargetIndices(): [number, string[], Array<IGeometryBufferTextureTypeAndFormat | undefined>] {
@@ -1553,17 +1645,43 @@ export class GeometryBufferRenderer {
             textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV ||
             textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
 
+        const useMultiview = this._isMultiviewEnabled();
+        const targetSize = useMultiview ? { width: dimensions.width, height: dimensions.height, layers: 2 } : dimensions;
+
         this._multiRenderTarget = new MultiRenderTarget(
             "gBuffer",
-            dimensions,
+            targetSize,
             count,
             this._scene,
-            { generateMipMaps: false, generateDepthTexture: true, types: textureTypes, formats: textureFormats, samplingModes, depthTextureFormat: this._depthFormat },
+            {
+                generateMipMaps: false,
+                generateDepthTexture: true,
+                types: textureTypes,
+                formats: textureFormats,
+                samplingModes,
+                depthTextureFormat: this._depthFormat,
+                ...(useMultiview
+                    ? {
+                          isMultiview: true,
+                          targetTypes: new Array(count).fill(Constants.TEXTURE_2D_ARRAY),
+                          layerCounts: new Array(count).fill(2),
+                      }
+                    : {}),
+            },
             textureNames.concat("gBuffer_DepthBuffer")
         );
         if (!this.isSupported) {
             return;
         }
+        // MultiRenderTarget.updateCount creates the textures again, and disposing the geometry buffer releases them
+        const gBuffer = this._multiRenderTarget;
+        gBuffer._onTexturesChanged = (textures) => {
+            // (a geometry buffer the renderer no longer uses, after it unlinks from the prepass, changes nothing)
+            if (gBuffer === this._multiRenderTarget) {
+                this._indexIrradianceTexture(textures);
+            }
+        };
+        this._indexIrradianceTexture(gBuffer.textures);
         this._scene._setPreviousWorldMatricesRequired(this, !this._linkedWithPrePass && (this._enableVelocity || this._enableVelocityLinear));
         this._multiRenderTarget.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._multiRenderTarget.wrapV = Texture.CLAMP_ADDRESSMODE;
@@ -1571,7 +1689,7 @@ export class GeometryBufferRenderer {
         this._multiRenderTarget.renderParticles = false;
         this._multiRenderTarget.renderList = null;
         // with multiview, it holds the view of each eye, for the post-processes of each eye and the materials of both
-        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass;
+        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass && !useMultiview;
 
         // Depth is always the first texture in the geometry buffer renderer!
         const layoutAttachmentsAll = [true];

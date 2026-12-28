@@ -30,6 +30,7 @@ export const enum FeatureName {
     PrimitiveIndex = "primitive-index",
     TextureComponentSwizzle = "texture-component-swizzle",
     ViewInstancing = "view-instancing",
+    MultisampleArray = "multisample-array",
 }
 
 /** @internal */
