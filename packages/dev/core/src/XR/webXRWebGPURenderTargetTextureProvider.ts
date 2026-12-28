@@ -129,16 +129,10 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     }
 
     /**
-     * Wraps the sub-image's color (and optional depth/stencil) GPUTextures and builds a new render target
-     * texture around them. Use this on first creation and whenever the sub-image texture size changes.
-     * @param width the width of the render target
-     * @param height the height of the render target
+     * Resolves the MSAA sample count to use for an XR projection layer render target.
      * @param colorTexture the sub-image color GPUTexture
-     * @param depthStencilTexture the sub-image depth/stencil GPUTexture, if any
-     * @param depthStencilFormat the WebGPU depth/stencil format the layer was created with, if depth is provided
-     * @param multiview whether the render target should be a multiview render target
-     * @param existingObjectRenderer caller-owned per-eye context, if draws were prepared before presentation
-     * @returns the created render target texture
+     * @param multiview whether the render target uses multiview rendering
+     * @returns the resolved MSAA sample count
      */
     private _resolveProjectionSampleCount(colorTexture: GPUTexture, multiview: boolean): number {
         if (this.layerWrapper.layerType !== "XRProjectionLayer" || (colorTexture.sampleCount ?? 1) > 1) {
@@ -151,11 +145,7 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
         }
         const webgpuEngine = this._webgpuEngine as unknown as { _mainPassSampleCount?: number; getCreationOptions?: () => { antialias?: boolean } };
         const desiredSamples =
-            typeof webgpuEngine._mainPassSampleCount === "number"
-                ? webgpuEngine._mainPassSampleCount
-                : webgpuEngine.getCreationOptions?.()?.antialias
-                  ? maxSamples
-                  : 1;
+            typeof webgpuEngine._mainPassSampleCount === "number" ? webgpuEngine._mainPassSampleCount : webgpuEngine.getCreationOptions?.()?.antialias ? maxSamples : 1;
         if (desiredSamples <= 1) {
             return 1;
         }

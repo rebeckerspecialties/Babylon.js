@@ -735,10 +735,10 @@ export class ObjectRenderer {
                 this._currentMultiviewSceneUBO = this._scene._multiviewSceneUbo;
                 this._scene._setMultiviewSceneUniformBuffer(this._getSceneUBO(camera, true));
             } else {
-            // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
-            this._currentSceneUBO = this._scene._singleViewSceneUbo;
-            this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
-        }
+                // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
+                this._currentSceneUBO = this._scene._singleViewSceneUbo;
+                this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
+            }
         }
 
         this.onInitRenderingObservable.notifyObservers(this);
@@ -761,8 +761,8 @@ export class ObjectRenderer {
                         this._scene.setTransformMatrix(view, projection, view, projection);
                     }
                 } else {
-                this._scene.setTransformMatrix(camera.getViewMatrix(), camera.getProjectionMatrix(true));
-            }
+                    this._scene.setTransformMatrix(camera.getViewMatrix(), camera.getProjectionMatrix(true));
+                }
             }
             // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
             this._scene._activeCamera = camera;
@@ -794,8 +794,8 @@ export class ObjectRenderer {
                 this._scene._setMultiviewSceneUniformBuffer(this._currentMultiviewSceneUBO);
                 this._currentMultiviewSceneUBO = null;
             } else {
-            this._scene.setSceneUniformBuffer(this._currentSceneUBO);
-        }
+                this._scene.setSceneUniformBuffer(this._currentSceneUBO);
+            }
         }
 
         this._scene._viewPassId = this._currentViewPassId;

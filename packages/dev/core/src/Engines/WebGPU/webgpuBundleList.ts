@@ -172,7 +172,12 @@ export class WebGPUBundleList {
         this._currentItemIsBundle = false;
     }
 
-    public getBundleEncoder(colorFormats: (GPUTextureFormat | null)[], depthStencilFormat: GPUTextureFormat | undefined, sampleCount: number, viewCount = 1): GPURenderBundleEncoder {
+    public getBundleEncoder(
+        colorFormats: (GPUTextureFormat | null)[],
+        depthStencilFormat: GPUTextureFormat | undefined,
+        sampleCount: number,
+        viewCount = 1
+    ): GPURenderBundleEncoder {
         if (!this._currentItemIsBundle) {
             this.addBundle();
             const descriptor: GPURenderBundleEncoderDescriptor = {

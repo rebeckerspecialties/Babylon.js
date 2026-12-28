@@ -1094,6 +1094,4 @@ describe("GeometryBufferRenderer multiview and deferred-clear observers", () => 
             engine.dispose();
         }
     });
-
-
 });

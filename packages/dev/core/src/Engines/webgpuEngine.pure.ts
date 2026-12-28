@@ -1592,8 +1592,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition = this._useVertexEyePositionOption ?? ShouldUseVertexEyePosition(this._adapterInfo);
 
             const deviceDescriptor = this._options.deviceDescriptor ?? {};
-            const baseRequiredFeatures =
-                deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
+            const baseRequiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
             const hasViewInstancing = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.ViewInstancing);
             const hasMultisampleArray = (this._adapterSupportedExtensions as string[]).includes(WebGPUConstants.FeatureName.MultisampleArray);
             const autoFeatures: GPUFeatureName[] = [];
@@ -1603,8 +1602,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (hasMultisampleArray) {
                 autoFeatures.push(WebGPUConstants.FeatureName.MultisampleArray as GPUFeatureName);
             }
-            const requiredFeatures =
-                autoFeatures.length > 0 ? Array.from(new Set([...(baseRequiredFeatures ?? []), ...autoFeatures])) : baseRequiredFeatures;
+            const requiredFeatures = autoFeatures.length > 0 ? Array.from(new Set([...(baseRequiredFeatures ?? []), ...autoFeatures])) : baseRequiredFeatures;
 
             if (requiredFeatures) {
                 const requestedExtensions = requiredFeatures;
@@ -5966,7 +5964,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const rtWrapper = renderTargetWrapper as WebGPURenderTargetWrapper;
         const sampleCount = renderTargetWrapper.samples;
         const useMSAA = sampleCount > 1;
-        const isMultiview = !!(rtWrapper.texture?.isMultiview);
+        const isMultiview = !!rtWrapper.texture?.isMultiview;
         const viewCount = isMultiview ? Math.max(2, rtWrapper.texture?.depth || 2) : 1;
         this._cacheRenderPipeline?.setViewCount?.(viewCount);
 
@@ -5994,7 +5992,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
 
             if (useMSAA) {
-                const gpuMSAATexture = isMultiview ? gpuDepthStencilWrapper.getMSAATexture(sampleCount, 0, viewCount) : gpuDepthStencilWrapper.getMSAATexture(sampleCount, depthLayerIndex);
+                const gpuMSAATexture = isMultiview
+                    ? gpuDepthStencilWrapper.getMSAATexture(sampleCount, 0, viewCount)
+                    : gpuDepthStencilWrapper.getMSAATexture(sampleCount, depthLayerIndex);
 
                 depthStencilView = gpuMSAATexture ? this._getViewWithBaseArrayLayer(gpuMSAATexture, baseDepthDesc, 0) : undefined;
                 format = gpuMSAATexture?.format;
@@ -6389,7 +6389,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._setDepthTextureFormat(this._rttRenderPassWrapper);
         this._setColorFormat(this._rttRenderPassWrapper);
 
-        const isMultiview = !!(texture.texture?.isMultiview);
+        const isMultiview = !!texture.texture?.isMultiview;
         const viewCount = isMultiview ? Math.max(2, texture.texture?.depth || 2) : 1;
         this._cacheRenderPipeline?.setViewCount?.(viewCount);
 
@@ -6505,16 +6505,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         const isInternal = (v: unknown): v is InternalTexture => !!v && typeof (v as InternalTexture)._hardwareTexture !== "undefined";
-        const colorInternal = isInternal(colorTexture)
-            ? colorTexture
-            : colorTexture
-              ? this.wrapWebGPUTexture(colorTexture, false)
-              : undefined;
-        const depthInternal = isInternal(depthStencilTexture)
-            ? depthStencilTexture
-            : depthStencilTexture
-              ? this.wrapWebGPUTexture(depthStencilTexture, false)
-              : undefined;
+        const colorInternal = isInternal(colorTexture) ? colorTexture : colorTexture ? this.wrapWebGPUTexture(colorTexture, false) : undefined;
+        const depthInternal = isInternal(depthStencilTexture) ? depthStencilTexture : depthStencilTexture ? this.wrapWebGPUTexture(depthStencilTexture, false) : undefined;
 
         const rtWrapper = this.createRenderTargetTexture(
             { width, height, layers: 2 },
@@ -7279,7 +7271,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (this._snapshotRendering.record) {
             this._applyRenderPassChanges(bundleList);
-            renderPass2 = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount, this._cacheRenderPipeline.viewCount); // for snapshot recording mode
+            renderPass2 = bundleList.getBundleEncoder(
+                this._cacheRenderPipeline.colorFormats,
+                this._depthTextureFormat,
+                this.currentSampleCount,
+                this._cacheRenderPipeline.viewCount
+            ); // for snapshot recording mode
             bundleList.numDrawCalls++;
         }
 

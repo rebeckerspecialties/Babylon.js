@@ -286,14 +286,11 @@ export class MultiviewPostProcessing {
                         sceneTarget.createDepthStencilTexture(0, false, true, 1, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, `${camera.name} (multiview depth)`);
                     }
                 } else {
-                    sceneTarget = (engine as unknown as {
-                        createMultiviewRenderTargetTexture(
-                            w: number,
-                            h: number,
-                            color?: InternalTexture,
-                            depth?: InternalTexture
-                        ): WebGPURenderTargetWrapper;
-                    }).createMultiviewRenderTargetTexture(width, height, colorInternals[0], outputWebGPUDepthStencil ?? undefined);
+                    sceneTarget = (
+                        engine as unknown as {
+                            createMultiviewRenderTargetTexture(w: number, h: number, color?: InternalTexture, depth?: InternalTexture): WebGPURenderTargetWrapper;
+                        }
+                    ).createMultiviewRenderTargetTexture(width, height, colorInternals[0], outputWebGPUDepthStencil ?? undefined);
                 }
                 this._sceneTarget = sceneTarget;
                 this._borrowedWebGPUDepthStencil = outputWebGPUDepthStencil;
@@ -526,15 +523,15 @@ export class MultiviewPostProcessing {
         effectRenderer.saveStates();
         try {
             engine.setAlphaMode(Constants.ALPHA_DISABLE);
-        engine.bindMultiviewFramebuffer(output);
-        engine.setViewport(camera.viewport);
-        effectRenderer.applyEffectWrapper(eyesOutput);
-        eyesOutput.effect._bindTexture("eyesSampler", eyeOutputs.texture);
-        effectRenderer.draw();
+            engine.bindMultiviewFramebuffer(output);
+            engine.setViewport(camera.viewport);
+            effectRenderer.applyEffectWrapper(eyesOutput);
+            eyesOutput.effect._bindTexture("eyesSampler", eyeOutputs.texture);
+            effectRenderer.draw();
         } finally {
             engine.setAlphaMode(previousAlphaMode);
-        effectRenderer.restoreStates();
-    }
+            effectRenderer.restoreStates();
+        }
     }
 
     // The texture array the post-processes of each eye end in: the size of the output, 8 bits (half float for an sRGB output, which the last
